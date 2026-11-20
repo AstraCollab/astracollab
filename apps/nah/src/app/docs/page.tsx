@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ArrowRight, Blocks, Braces, Brain, GitBranch, Globe, Radio, Terminal, Workflow } from "lucide-react";
+import { ArrowRight, Blocks, Braces, Brain, Cloud, GitBranch, Globe, Radio, Terminal, Workflow } from "lucide-react";
 import { Code, DocHeader, DocSection, DocsShell } from "@/components/docs/DocsShell";
 
 const cards = [
@@ -15,6 +15,7 @@ const cards = [
   { title: "Make workflows", detail: "Turn known sequences into validated, reusable steps.", href: "/docs/workflows", icon: Workflow, label: "ORCHESTRATION" },
   { title: "Conversation state", detail: "Continue chats from transcript history and persist sessions safely.", href: "/docs/memory", icon: Brain, label: "SESSION STATE" },
   { title: "Cognitive memory", detail: "Configure durable facts and retrieval across conversations.", href: "/docs/cognitive-memory", icon: Brain, label: "OPTIONAL MEMORY" },
+  { title: "Connect over MCP", detail: "Register an OAuth client, authorize your org, and call hosted agents from any MCP-capable client.", href: "/docs/cloud", icon: Cloud, label: "CLOUD" },
 ];
 
 export default function DocsHome() {

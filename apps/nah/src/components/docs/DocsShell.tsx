@@ -11,6 +11,7 @@ const groups = [
   { label: "MEMORY", links: [{ title: "Conversation state", href: "/docs/memory" }, { title: "Cognitive memory", href: "/docs/cognitive-memory" }] },
   { label: "OPERATE", links: [{ title: "Host NAH Studio", href: "/docs/studio-hosting" }] },
   { label: "CLI", links: [{ title: "Command line", href: "/docs/cli" }] },
+  { label: "CLOUD", links: [{ title: "Connect over MCP", href: "/docs/cloud" }] },
 ];
 
 export function DocsShell({ current, children }: { current: string; children: ReactNode }) {
