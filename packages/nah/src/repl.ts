@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import { createHash } from "node:crypto";
 import * as nodePath from "node:path";
 
-import { formatWorkflowList, workflowStepsSummary, type HarnessEvent } from "not-another-harness";
+import { formatWorkflowList, workflowStepsSummary, type HarnessEvent, type MemoryItem, type MemoryTier } from "not-another-harness";
 import { WORKSPACE_WORKFLOW_DIR, loadWorkspaceWorkflows, resolveWorkspaceWorkflow, workspaceWorkflowBrief } from "./workspace-workflows.js";
 
 import { defaultSessionFile, withFileInclusions } from "./context.js";
@@ -17,7 +17,7 @@ import { renderCommandHelp } from "./commands.js";
 import { listSessionIds, resolveSessionFile } from "./context.js";
 import { listSessions } from "./session-picker.js";
 import { handleCogmemCommand } from "./cogmem-command.js";
-import { adoptUsage, flushStopNotice, loadSessionName, providerTokenTotals, resetUsage, resolveInjection, runTurn, type SessionState, type StepRecovery } from "./session.js";
+import { adoptUsage, flushStopNotice, loadSessionName, providerTokenTotals, resetUsage, resolveInjection, runTurn, smartCompactSession, type SessionState, type StepRecovery, AUTO_COMPACT_THRESHOLD_TOKENS } from "./session.js";
 import { runStudioCommand, confirmOnStdout } from "./studio-command.js";
 import {
   adoptSessionIdentity,
@@ -28,6 +28,9 @@ import {
 import { formatTaskLedger } from "./task-ledger.js";
 import { saveLastModel } from "./model-preferences.js";
 import { lookupRates } from "./rates.js";
+import { calculateMemoryHealth, formatHealthMetrics } from "./memory-health.js";
+import { exportMemory, importMemory, exportMemoryToStdout } from "./memory-import-export.js";
+import { proceduralMemory } from "./procedural-memory.js";
 import { formatUsd, projectStepCostUsd } from "./budget.js";
 import { formatTokens } from "./tui/sidebar.js";
 
@@ -1055,24 +1058,48 @@ export const handleSlashCommand = async (
         out.write(c.red("configure a model before compacting: set a provider API key, then use /model <provider:model-id>\n"));
         return "handled";
       }
-      const { compactMessages } = await import("not-another-harness");
-      const compacted = await compactMessages({
+      const flags = arg.split(/\s+/);
+      const preview = flags.includes("--preview");
+      const smart = !flags.includes("--no-smart");
+      const auto = flags.includes("--auto");
+
+      if (auto) {
+        const estimatedTokens = state.messages.reduce((sum, m) => {
+          const text = typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((p: { type?: string; text?: string }) => p.type === "text" ? (p.text ?? "") : "").join("") : "";
+          return sum + Math.ceil(text.length / 4);
+        }, 0);
+        if (estimatedTokens < AUTO_COMPACT_THRESHOLD_TOKENS) {
+          out.write(c.dim(`transcript ~${estimatedTokens.toLocaleString()} tokens, below ${AUTO_COMPACT_THRESHOLD_TOKENS.toLocaleString()} token auto-compact threshold\n`));
+          return "handled";
+        }
+        out.write(c.dim(`transcript ~${estimatedTokens.toLocaleString()} tokens exceeds ${AUTO_COMPACT_THRESHOLD_TOKENS.toLocaleString()} token threshold — compacting\n`));
+      }
+
+      const { smartCompactSession } = await import("./session.js");
+      const compacted = await smartCompactSession({
+        messages: state.messages,
         model: state.model.model,
         system: state.system,
-        messages: state.messages,
-        keepRecent: 6,
-        mode: "truncate",
+        preview,
+        smart,
       });
+
       if (!compacted) {
         out.write(c.dim("(nothing to compact yet)\n"));
-      } else {
-        try {
-          await state.store?.replace(compacted.messages);
-          state.messages = compacted.messages;
-          out.write(c.dim(`compacted −${compacted.droppedMessages} messages\n`));
-        } catch (e) {
-          out.write(c.red(`could not save compacted session: ${e instanceof Error ? e.message : String(e)}\n`));
-        }
+        return "handled";
+      }
+
+      if (preview) {
+        out.write(`${compacted.preview}\n`);
+        return "handled";
+      }
+
+      try {
+        await state.store?.replace(compacted.messages);
+        state.messages = compacted.messages;
+        out.write(c.dim(`smart-compacted −${compacted.droppedMessages} messages (preserved ${compacted.preservedMessages}, summary ~${compacted.summaryChars} chars)\n`));
+      } catch (e) {
+        out.write(c.red(`could not save compacted session: ${e instanceof Error ? e.message : String(e)}\n`));
       }
       return "handled";
     }
@@ -1144,7 +1171,7 @@ export const handleSlashCommand = async (
         out.write("\n");
       }
 
-      if (description.domains.length > 0) {
+if (description.domains.length > 0) {
         out.write(`${c.bold("Per-Domain Reliability:")}\n`);
         for (const { domain, reliability, samples } of description.domains) {
           const pct = Math.round(reliability * 100);
@@ -1152,8 +1179,301 @@ export const handleSlashCommand = async (
           out.write(`  ${domain}: ${color(`${pct}%`)} reliability (${samples} tasks)\n`);
         }
       }
+
+      // Show missed triggers: memories that should have been injected but weren't
+      if (log && log.entries.length > 0) {
+        const allMissed = log.entries.flatMap(e => e.missedTriggers ?? []);
+        if (allMissed.length > 0) {
+          out.write(`${c.bold("Missed Triggers:")} ${c.dim("(memories that should have been injected)")}\n`);
+          // Group by turn
+          const missedByTurn = new Map<number, typeof allMissed>();
+          for (const entry of log.entries) {
+            if (entry.missedTriggers && entry.missedTriggers.length > 0) {
+              missedByTurn.set(entry.turn, entry.missedTriggers);
+            }
+          }
+          for (const [turn, missed] of missedByTurn) {
+            out.write(`  ${c.dim(`turn ${turn}:`)}\n`);
+            for (const m of missed) {
+              const toolInfo = m.toolUsed ? c.dim(` via ${m.toolUsed}`) : "";
+              out.write(`    ${c.yellow("⚠")} ${m.gist.slice(0, 80)}${toolInfo}\n`);
+              out.write(`      ${c.dim(m.reason)}\n`);
+            }
+          }
+          out.write("\n");
+        }
+      }
+
+      out.write("\n");
+      }
+
+      // Health subcommand
+      if (arg === "health") {
+        const health = await calculateMemoryHealth(state.cognitiveMemory, state.memoryInjectionLog);
+        const lines = formatHealthMetrics(health);
+        for (const line of lines) {
+          out.write(`${line}\n`);
+        }
+        return "handled";
+      }
+
+      // Export subcommand: /memory export [--format=jsonl|json|markdown] [--include-l3] [file]
+      if (arg.startsWith("export")) {
+        const args = arg.slice("export".length).trim().split(/\s+/);
+        let format: "jsonl" | "json" | "markdown" = "jsonl";
+        let includeL3 = false;
+        let filePath: string | null = null;
+
+        for (const arg of args) {
+          if (arg.startsWith("--format=")) {
+            format = arg.slice("--format=".length) as "jsonl" | "json" | "markdown";
+          } else if (arg === "--include-l3") {
+            includeL3 = true;
+          } else if (!arg.startsWith("--")) {
+            filePath = arg;
+          }
+        }
+
+        try {
+          if (filePath) {
+            await exportMemory(state.cognitiveMemory, filePath, { format, includeL3 });
+            out.write(c.green(`Exported to ${filePath}\n`));
+          } else {
+            await exportMemoryToStdout(state.cognitiveMemory, { format, includeL3 });
+          }
+        } catch (error) {
+          out.write(c.red(`Export failed: ${error instanceof Error ? error.message : String(error)}\n`));
+        }
+        return "handled";
+      }
+
+      // Import subcommand: /memory import <file> [--skip-existing] [--tier=L1|L2|L3]
+      if (arg.startsWith("import")) {
+        const args = arg.slice("import".length).trim().split(/\s+/);
+        let filePath: string | null = null;
+        let skipExisting = true;
+        let targetTier: "L1" | "L2" | "L3" = "L2";
+
+        for (const arg of args) {
+          if (arg.startsWith("--skip-existing=")) {
+            skipExisting = arg.slice("--skip-existing=".length) === "true";
+          } else if (arg.startsWith("--tier=")) {
+            const tier = arg.slice("--tier=".length).toUpperCase();
+            if (["L1", "L2", "L3"].includes(tier)) {
+              targetTier = tier as "L1" | "L2" | "L3";
+            }
+          } else if (!arg.startsWith("--")) {
+            filePath = arg;
+          }
+        }
+
+        if (!filePath) {
+          out.write(c.red("Usage: /memory import <file> [--skip-existing=true|false] [--tier=L1|L2|L3]\n"));
+          return "handled";
+        }
+
+        try {
+          const result = await importMemory(state.cognitiveMemory, filePath, { skipExisting, targetTier });
+          out.write(c.green(`Imported ${result.imported} memories, skipped ${result.skipped} duplicates\n`));
+          if (result.errors.length > 0) {
+            out.write(c.yellow(`${result.errors.length} errors:\n`));
+            for (const err of result.errors) out.write(c.dim(`  ${err}\n`));
+          }
+        } catch (error) {
+          out.write(c.red(`Import failed: ${error instanceof Error ? error.message : String(error)}\n`));
+        }
+        return "handled";
+      }
+
+      // Procedural subcommand
+      if (arg === "procedural") {
+        const patterns = proceduralMemory.getPatterns();
+        if (patterns.length === 0) {
+          out.write(c.dim("No procedural patterns detected yet.\n"));
+        } else {
+          out.write(`${c.bold("Procedural Memory Patterns")}\n`);
+          for (const pattern of patterns) {
+            const steps = pattern.sequence.map(s => `\`${s}\``).join(" → ");
+            out.write(`  ${c.cyan(String(pattern.count))}x: ${steps}\n`);
+            out.write(`    ${c.dim(`confidence: ${(pattern.confidence * 100).toFixed(0)}% | suggested: ${pattern.suggestedName}`)}\n`);
+          }
+        }
+        return "handled";
+      }
+
+      // Health subcommand
+      if (arg === "health") {
+        const health = await calculateMemoryHealth(state.cognitiveMemory, state.memoryInjectionLog);
+        const lines = formatHealthMetrics(health);
+        for (const line of lines) {
+          out.write(`${line}\n`);
+        }
+        return "handled";
+      }
+
+      // List subcommand: /memory list [--tier=L1|L2|L3] — show all memories with IDs
+      if (arg === "list" || arg.startsWith("list ")) {
+        const snapshot = await state.cognitiveMemory.getSnapshot();
+        const tiers: MemoryTier[] = ["L1", "L2", "L3"];
+        const tierFilter = arg.split(" ").find((a) => a.startsWith("--tier="))?.slice("--tier=".length).toUpperCase();
+        const filtered = tiers.filter((t) => !tierFilter || t === tierFilter);
+        const items: Array<{ id: string; content: string; tier: MemoryTier; domains: string[] }> = [];
+        for (const tier of filtered) {
+          const arr = snapshot[tier as keyof typeof snapshot] as MemoryItem[];
+          for (const item of arr) {
+            items.push({ id: item.id, content: item.content, tier: item.tier as MemoryTier, domains: item.metadata.domains });
+          }
+        }
+        if (items.length === 0) {
+          out.write(c.dim("(no memories)\n"));
+        } else {
+          out.write(`${c.bold("Memories")}\n`);
+          for (const item of items) {
+            const tierColor = item.tier === "L1" ? c.green : item.tier === "L2" ? c.yellow : c.dim;
+            const domains = item.domains.slice(0, 3);
+            const tag = domains.length > 0 ? c.dim(` [${domains.join(", ")}]`) : "";
+            out.write(`  ${tierColor(item.tier)} ${c.dim(item.id.slice(0, 12))} ${item.content.slice(0, 80)}${tag}\n`);
+          }
+        }
+        out.write(c.dim("\nEdit: /memory edit <id> <new content> | Tag: /memory tag <id> <domain>\n"));
+        out.write(c.dim("Promote: /memory promote <id> | Archive: /memory archive <id>\n"));
+        return "handled";
+      }
+
+      // Edit subcommand: /memory edit <id> <new content>
+      if (arg.startsWith("edit ")) {
+        const restOfArg = arg.slice("edit".length).trim();
+        if (restOfArg === "--interactive") {
+          const snapshot = await state.cognitiveMemory.getSnapshot();
+          const items: MemoryItem[] = [...snapshot.l1, ...snapshot.l2, ...snapshot.l3];
+          if (items.length === 0) {
+            out.write(c.dim("(no memories to edit)\n"));
+            return "handled";
+          }
+          out.write(`${c.bold("Memories available for editing")}\n`);
+          out.write(c.dim("Use: /memory edit <id> <new content>\n\n"));
+          for (const item of items) {
+            const tierColor = item.tier === "L1" ? c.green : item.tier === "L2" ? c.yellow : c.dim;
+            const domains = item.metadata.domains.slice(0, 3);
+            const tag = domains.length > 0 ? c.dim(` [${domains.join(", ")}]`) : "";
+            out.write(`  ${tierColor(item.tier)} ${c.dim(item.id)} ${item.content}${tag}\n`);
+          }
+          return "handled";
+        }
+        const parts = restOfArg.split(/\s+/);
+        const id = parts[0];
+        const newContent = parts.slice(1).join(" ").trim();
+        if (!id || !newContent) {
+          out.write(c.red("Usage: /memory edit <id> <new content>\n"));
+          return "handled";
+        }
+        const snapshot = await state.cognitiveMemory.getSnapshot();
+        const items: MemoryItem[] = [...snapshot.l1, ...snapshot.l2, ...snapshot.l3];
+        const item = items.find((i) => i.id === id || i.id.startsWith(id));
+        if (!item) {
+          out.write(c.red(`Memory ${id} not found\n`));
+          return "handled";
+        }
+        const ok = await state.cognitiveMemory.forget(item.id);
+        if (!ok) {
+          out.write(c.red(`Failed to remove memory ${item.id}\n`));
+          return "handled";
+        }
+        await state.cognitiveMemory.addMemory({ ...item, content: newContent }, item.tier as MemoryTier);
+        out.write(c.green(`Memory ${item.id.slice(0, 12)} updated\n`));
+        return "handled";
+      }
+
+      // Tag subcommand: /memory tag <id> <domain>
+      if (arg.startsWith("tag ")) {
+        const parts = arg.slice("tag".length).trim().split(/\s+/);
+        const id = parts[0];
+        const domain = parts[1];
+        if (!id || !domain) {
+          out.write(c.red("Usage: /memory tag <id> <domain>\n"));
+          return "handled";
+        }
+        const snapshot = await state.cognitiveMemory.getSnapshot();
+        const items: MemoryItem[] = [...snapshot.l1, ...snapshot.l2, ...snapshot.l3];
+        const item = items.find((i) => i.id === id || i.id.startsWith(id));
+        if (!item) {
+          out.write(c.red(`Memory ${id} not found\n`));
+          return "handled";
+        }
+        if (item.metadata.domains.includes(domain)) {
+          out.write(c.yellow(`Memory ${id.slice(0, 12)} already tagged "${domain}"\n`));
+          return "handled";
+        }
+        const ok = await state.cognitiveMemory.forget(item.id);
+        if (!ok) {
+          out.write(c.red(`Failed to remove memory ${item.id}\n`));
+          return "handled";
+        }
+        await state.cognitiveMemory.addMemory(
+          { ...item, metadata: { ...item.metadata, domains: [...item.metadata.domains, domain] } },
+          item.tier as MemoryTier,
+        );
+        out.write(c.green(`Memory ${id.slice(0, 12)} tagged "${domain}"\n`));
+        return "handled";
+      }
+
+      // Promote subcommand: /memory promote <id>
+      if (arg.startsWith("promote ")) {
+        const id = arg.slice("promote".length).trim();
+        if (!id) {
+          out.write(c.red("Usage: /memory promote <id>\n"));
+          return "handled";
+        }
+        const snapshot = await state.cognitiveMemory.getSnapshot();
+        const items: MemoryItem[] = [...snapshot.l1, ...snapshot.l2, ...snapshot.l3];
+        const item = items.find((i) => i.id === id || i.id.startsWith(id));
+        if (!item) {
+          out.write(c.red(`Memory ${id} not found\n`));
+          return "handled";
+        }
+        if (item.tier === "L1") {
+          out.write(c.yellow(`Memory ${id.slice(0, 12)} is already in L1\n`));
+          return "handled";
+        }
+        const ok = await state.cognitiveMemory.forget(item.id);
+        if (!ok) {
+          out.write(c.red(`Failed to remove memory ${item.id}\n`));
+          return "handled";
+        }
+        await state.cognitiveMemory.addMemory({ ...item }, "L1");
+        out.write(c.green(`Memory ${id.slice(0, 12)} promoted to L1\n`));
+        return "handled";
+      }
+
+      // Archive subcommand: /memory archive <id>
+      if (arg.startsWith("archive ")) {
+        const id = arg.slice("archive".length).trim();
+        if (!id) {
+          out.write(c.red("Usage: /memory archive <id>\n"));
+          return "handled";
+        }
+        const snapshot = await state.cognitiveMemory.getSnapshot();
+        const items: MemoryItem[] = [...snapshot.l1, ...snapshot.l2, ...snapshot.l3];
+        const item = items.find((i) => i.id === id || i.id.startsWith(id));
+        if (!item) {
+          out.write(c.red(`Memory ${id} not found\n`));
+          return "handled";
+        }
+        if (item.tier === "L3") {
+          out.write(c.yellow(`Memory ${id.slice(0, 12)} is already in L3\n`));
+          return "handled";
+        }
+        const ok = await state.cognitiveMemory.forget(item.id);
+        if (!ok) {
+          out.write(c.red(`Failed to remove memory ${item.id}\n`));
+          return "handled";
+        }
+        await state.cognitiveMemory.addMemory({ ...item }, "L3");
+        out.write(c.green(`Memory ${id.slice(0, 12)} archived to L3\n`));
+        return "handled";
+      }
+
       return "handled";
-    }
     case "tensions": {
       if (!state.cognitiveMemory) {
         out.write(c.dim("(cognitive memory not active in this session)\n"));
@@ -1427,7 +1747,7 @@ export const startRepl = async (state: SessionState): Promise<void> => {
           // backend that is slow costs a moment of silence; one that is down
           // costs nothing, because `resolveInjection` contains the failure.
           const injection = await resolveInjection(state, prompt);
-          const turn = runTurn(state, prompt, { signal: abort.signal }, injection);
+          const turn = await runTurn(state, prompt, { signal: abort.signal }, injection);
           const turnFileChanges = state.activeFileChanges ?? [];
           const turnRef: ActiveTurn = { steer: (text) => turn.steer(text) };
           activeTurn = turnRef;

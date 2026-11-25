@@ -29,7 +29,11 @@ export type StudioEndpoint = {
   cwd?: string;
 };
 
+/** Gateway endpoint has the same shape as Studio endpoint. */
+export type GatewayEndpoint = StudioEndpoint;
+
 export const STUDIO_PACKAGE = "nah-studio";
+export const GATEWAY_PACKAGE = "nah-gateway";
 
 /**
  * The tag `/studio` installs from.
@@ -42,6 +46,9 @@ export const STUDIO_DIST_TAG = "latest";
 
 export const endpointPath = (home: string = os.homedir()): string =>
   nodePath.join(home, ".nah", "studio.json");
+
+export const gatewayEndpointPath = (home: string = os.homedir()): string =>
+  nodePath.join(home, ".nah", "gateway.json");
 
 /** Read it, or null. Never throws: every caller treats that as "no Studio". */
 export const readEndpoint = async (path: string = endpointPath()): Promise<StudioEndpoint | null> => {
@@ -122,6 +129,84 @@ export const probeStudio = async (
 };
 
 /**
+ * Read a gateway endpoint file, or null.
+ */
+export const readGatewayEndpoint = async (path: string = gatewayEndpointPath()): Promise<GatewayEndpoint | null> => {
+  try {
+    const parsed = JSON.parse(await fs.readFile(path, "utf8")) as Partial<GatewayEndpoint>;
+    if (typeof parsed.url !== "string" || typeof parsed.pid !== "number") return null;
+    return {
+      url: parsed.url,
+      ...(parsed.token === undefined ? {} : { token: parsed.token }),
+      pid: parsed.pid,
+      startedAt: parsed.startedAt ?? 0,
+      version: parsed.version ?? "unknown",
+      ...(parsed.nahBin === undefined ? {} : { nahBin: parsed.nahBin }),
+      ...(parsed.cwd === undefined ? {} : { cwd: parsed.cwd }),
+    };
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * The Gateway to report to, or null.
+ */
+export const liveGatewayEndpoint = async (path: string = gatewayEndpointPath()): Promise<GatewayEndpoint | null> => {
+  const endpoint = await readGatewayEndpoint(path);
+  if (!endpoint) return null;
+  return isProcessAlive(endpoint.pid) ? endpoint : null;
+};
+
+/**
+ * Remove a Gateway's endpoint file, but only if it is still that Gateway's.
+ */
+export const clearGatewayEndpoint = async (pid: number, path: string = gatewayEndpointPath()): Promise<void> => {
+  const existing = await readGatewayEndpoint(path);
+  if (existing && existing.pid !== pid) return;
+  await fs.rm(path, { force: true });
+};
+
+/**
+ * Is a Gateway answering?
+ */
+export const probeGateway = async (
+  endpoint: GatewayEndpoint,
+  timeoutMs = 1_500,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> => {
+  try {
+    const response = await fetchImpl(new URL("/api/health", endpoint.url), {
+      headers: endpoint.token === undefined ? {} : { authorization: `Bearer ${endpoint.token}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The latest published version of the Gateway on npm, or null when the registry
+ * is unreachable.
+ */
+export const latestGatewayVersion = async (
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 2_000,
+): Promise<string | null> => {
+  try {
+    const response = await fetchImpl(`https://registry.npmjs.org/${GATEWAY_PACKAGE}/latest`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) return null;
+    const data = await response.json() as { version?: string };
+    return typeof data.version === "string" ? data.version : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
  * Compare two semver strings.
  *
  * Returns negative when `a` is older than `b`, positive when newer, zero when equal.
@@ -177,10 +262,9 @@ export const compareVersions = (a: string, b: string): number => {
  * Asked before `/studio` starts one, so a dashboard that is a release behind
  * can be upgraded rather than quietly running an old build.
  *
- * Reads the `beta` dist-tag rather than `latest`: the Studio is a prerelease, and
- * `latest` is whatever was last published without a tag — which on a project like
- * this is the first build, and it stays there. Comparing against it would mean the
- * upgrade prompt never fires, or fires for a downgrade.
+ * Reads the Studio's published dist-tag (`latest`). A fresh install and an upgrade
+ * both resolve to it, so comparing against it — and installing from it — never pins
+ * a user to an old or dead tag.
  */
 export const latestStudioVersion = async (
   fetchImpl: typeof fetch = fetch,

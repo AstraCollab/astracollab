@@ -125,7 +125,7 @@ describe("auto-continue", () => {
     // Before, the turn ended here and only the human could restart it.
     const state = makeState(scripted([{ tool: true }, { text: "stopping here" }]), openLedger());
 
-    const result = await drain(runTurn(state, "add the api keys page"));
+    const result = await drain(await runTurn(state, "add the api keys page"));
 
     expect(result.continuations).toBe(1);
     // The run took a step past the model's own stop.
@@ -140,7 +140,7 @@ describe("auto-continue", () => {
     // finished task.
     const state = makeState(scripted([{ tool: true }, { text: "stopping here" }]), openLedger());
 
-    await drain(runTurn(state, "add the api keys page"));
+    await drain(await runTurn(state, "add the api keys page"));
 
     expect(state.stopNotice).toContain("plan unfinished");
     expect(state.stopNotice).toContain("step");
@@ -154,7 +154,7 @@ describe("auto-continue", () => {
     ledger.checks = ledger.checks.map((check) => ({ ...check, status: "passed" as const }));
     const state = makeState(scripted([{ tool: true }, { text: "all done" }]), ledger);
 
-    const result = await drain(runTurn(state, "add the api keys page"));
+    const result = await drain(await runTurn(state, "add the api keys page"));
 
     expect(result.continuations).toBe(0);
     expect(result.steps).toBe(2);
@@ -166,7 +166,7 @@ describe("auto-continue", () => {
     // asked mid-plan deserves an answer, not a nudge back to the plan.
     const state = makeState(scripted([{ text: "the plan is at step 2 of 2" }]), openLedger());
 
-    const result = await drain(runTurn(state, "how far along is the plan?"));
+    const result = await drain(await runTurn(state, "how far along is the plan?"));
 
     expect(result.continuations).toBe(0);
     expect(result.steps).toBe(1);
@@ -181,7 +181,7 @@ describe("auto-continue", () => {
       openLedger(),
     );
 
-    const result = await drain(runTurn(state, "add the api keys page"));
+    const result = await drain(await runTurn(state, "add the api keys page"));
 
     expect(result.continuations).toBe(2);
   });
@@ -192,7 +192,7 @@ describe("auto-continue", () => {
     const store = createJsonlSessionStore(nodePath.join(dir, "s.jsonl"));
     const state = { ...makeState(scripted([{ tool: true }, { text: "stopping here" }]), openLedger()), store };
 
-    await drain(runTurn(state, "add the api keys page"));
+    await drain(await runTurn(state, "add the api keys page"));
 
     const reloaded = await createJsonlSessionStore(nodePath.join(dir, "s.jsonl")).load();
     const texts = reloaded

@@ -44,7 +44,7 @@ export default defineConfig({
         `${entryName === "index" ? "cognitive-memory" : entryName}.${format === "cjs" ? "cjs" : "js"}`
     },
     rollupOptions: {
-      external: ["ofetch", "ai", /^ai\//, "zod"],
+      external: ["ofetch", "ai", /^ai\//, "zod", "onnxruntime-node", "@xenova/transformers"],
       output: {
         globals: { ofetch: "ofetch", ai: "ai", zod: "zod" }
       }

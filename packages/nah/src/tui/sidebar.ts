@@ -61,6 +61,13 @@ export type SidebarData = {
   workspaceRoot: string | null;
   /** True when this session is connected to a running Studio dashboard. */
   studioConnected: boolean;
+  /** Reasoning trace for the current turn (thought → action → observation). */
+  reasoningTrace?: Array<{
+    step: number;
+    thought: string;
+    action: { tool: string; input: unknown } | null;
+    observation: string | null;
+  }>;
 };
 
 /** 1.2k / 3.4m, matching the status line's notation. */
@@ -190,6 +197,26 @@ export const formatSidebar = (data: SidebarData, width: number): string[] => {
   if (data.undoDepth > 0) row(c.dim(`${data.undoDepth} undoable`));
   if (data.studioConnected) row(c.green("studio connected"));
   if (data.providerStatus) row(c.yellow(clip(data.providerStatus, width)));
+
+  // Reasoning trace (when task_ledger is active)
+  if (data.reasoningTrace && data.reasoningTrace.length > 0) {
+    section("Reasoning");
+    for (const entry of data.reasoningTrace) {
+      if (entry.thought) {
+        const thought = entry.thought.length > width - 4 ? entry.thought.slice(0, width - 7) + "…" : entry.thought;
+        row(c.dim(`  thought: ${thought}`));
+      }
+      if (entry.action) {
+        const toolName = entry.action.tool;
+        const inputStr = JSON.stringify(entry.action.input).slice(0, width - 12);
+        row(c.cyan(`  action: ${toolName}(${inputStr})`));
+      }
+      if (entry.observation) {
+        const obs = entry.observation.length > width - 4 ? entry.observation.slice(0, width - 7) + "…" : entry.observation;
+        row(c.green(`  obs: ${obs}`));
+      }
+    }
+  }
 
   return lines;
 };

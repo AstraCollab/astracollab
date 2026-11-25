@@ -18,10 +18,12 @@ import {
   type CognitiveMemoryConfig,
   type ContextEntry,
   type Memory as ServiceMemory,
+  type RememberRequest,
 } from "cogmemory";
 import type { MemoryInjectionReport, MemoryItem } from "not-another-harness";
 
 import type { MemoryDescription, MemoryTensionView, SessionMemory } from "./memory-backend.js";
+import { CircuitBreaker, withRetry, WriteQueue } from "./circuit-breaker.js";
 
 /**
  * How long the pre-turn context build may take.
@@ -193,6 +195,24 @@ export type HostedMemory = SessionMemory & {
  * that happens after the answer gets the SDK's. Same key, same URL — only the
  * patience differs.
  */
+/**
+ * Build the hosted backend.
+ *
+ * Construction performs no I/O. A service that is down must not stop the CLI
+ * from starting, and `/cogmem setup` needs a client it can point at a URL that
+ * is still being typed. `checkHealth` is the explicit way to find out whether it
+ * works.
+ *
+ * Two clients, not one, because the resource methods take no per-request
+ * timeout: the only call in front of the user gets a short budget, and the work
+ * that happens after the answer gets the SDK's. Same key, same URL — only the
+ * patience differs.
+ *
+ * Resilience features:
+ * - Circuit breaker: after 3 consecutive failures, skip hosted for 30s, use local only
+ * - Exponential backoff on retries
+ * - Queue writes locally during outage, flush on recovery
+ */
 export const hostedMemory = (options: HostedMemoryOptions): HostedMemory => {
   const shared: Omit<CognitiveMemoryConfig, "timeout" | "retry"> = {
     apiKey: options.apiKey,
@@ -203,9 +223,66 @@ export const hostedMemory = (options: HostedMemoryOptions): HostedMemory => {
   const warm = createClient(shared);
   let failure: string | null = null;
 
+  // Circuit breaker for hot path (planInjection)
+  const hotCircuitBreaker = new CircuitBreaker({
+    failureThreshold: 3,
+    resetTimeoutMs: 30_000,
+    successThreshold: 2,
+    onStateChange: (state) => {
+      if (process.env.NAH_MEMORY_DEBUG === "1") {
+        console.log(`  [cogmem] Circuit breaker: ${state}`);
+      }
+    },
+  });
+
+  // Circuit breaker for warm path (search, postTurnAsync, etc.)
+  const warmCircuitBreaker = new CircuitBreaker({
+    failureThreshold: 5,
+    resetTimeoutMs: 30_000,
+    successThreshold: 2,
+    onStateChange: (state) => {
+      if (process.env.NAH_MEMORY_DEBUG === "1") {
+        console.log(`  [cogmem] Warm circuit breaker: ${state}`);
+      }
+    },
+  });
+
+  // Write queue for buffering writes during outages
+  const writeQueue = new WriteQueue(async (writes) => {
+    // Flush queued writes when service recovers
+    for (const write of writes) {
+      switch (write.type) {
+        case "postTurnAsync":
+          await warm.turns.learn(write.payload as any);
+          break;
+        case "remember":
+          await warm.memories.create(write.payload as any);
+          break;
+        case "forget":
+          await warm.memories.remove(write.payload as string);
+          break;
+        case "resolveTension":
+          await warm.tensions.resolve((write.payload as any).id, (write.payload as any).resolution);
+          break;
+      }
+    }
+  });
+
   const note = (label: string, error: unknown): void => {
     failure = describeFailure(error);
     if (process.env.NAH_MEMORY_DEBUG === "1") console.log(`  [cogmem] ${label} failed: ${failure}`);
+  };
+
+  /** Wrap a warm path call with circuit breaker and retry */
+  const withWarmResilience = async <T>(fn: () => Promise<T>): Promise<T> => {
+    return withRetry(
+      () => warmCircuitBreaker.execute(fn).then((result) => {
+        if (!result.success) throw result.error;
+        if (result.value === undefined) throw new Error("Circuit breaker returned undefined value");
+        return result.value;
+      }),
+      { maxRetries: 3, baseDelayMs: 500, maxDelayMs: 10_000, jitter: true }
+    );
   };
 
   /** Ranked lookup scoped to a project/agent; used by both `search` and `searchProject`. */
@@ -214,20 +291,23 @@ export const hostedMemory = (options: HostedMemoryOptions): HostedMemory => {
     limit,
     projectId,
     agentId,
+    teamId,
   }: {
     query: string;
     limit?: number;
     projectId?: string;
     agentId?: string;
+    teamId?: string;
   }): Promise<Array<{ item: MemoryItem; score: number }>> => {
     try {
-      const scope = { projectId: projectId ?? "default", agentId: agentId ?? "default" };
-      const response = await warm.recall.search({
+      const scope = { projectId: projectId ?? "default", agentId: agentId ?? "default", teamId };
+      const response = await withWarmResilience(() => warm.recall.search({
         query,
         ...(limit === undefined ? {} : { limit }),
         ...(projectId !== undefined ? { projectId } : {}),
         ...(agentId !== undefined ? { agentId } : {}),
-      });
+        ...(teamId !== undefined ? { teamId } : {}),
+      }));
       failure = null;
       return response.results.map((hit) => ({ item: toItem(hit.memory, scope), score: hit.score }));
     } catch (error) {
@@ -247,55 +327,66 @@ export const hostedMemory = (options: HostedMemoryOptions): HostedMemory => {
     checkHealth: () => warm.health(),
 
     async planInjection(injection = {}) {
-      try {
+      // Use circuit breaker for hot path
+      const result = await hotCircuitBreaker.execute(async () => {
         const report = await hot.context.build({
           ...(injection.userMessage === undefined ? {} : { userMessage: injection.userMessage }),
           ...(injection.forceFull === undefined ? {} : { forceFull: [...injection.forceFull] }),
           ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
           ...(options.agentId !== undefined ? { agentId: options.agentId } : {}),
         });
-        failure = null;
-        return {
-          text: report.text,
-          entries: report.entries.map((entry) => toEntry(entry, options)),
-          totalTokens: report.totalTokens,
-          truncated: report.truncated,
-        };
-      } catch (error) {
-        // The turn continues without a memory block. That is the whole point of
-        // the fallback: an empty prompt is a worse turn, not a failed one.
-        note("context.build", error);
+        return report;
+      });
+
+      if (!result.success) {
+        // Circuit open or failed - return empty injection, turn continues without memory
+        note("context.build", result.error);
         return EMPTY_INJECTION;
       }
+
+      const report = result.value!;
+      failure = null;
+      return {
+        text: report.text,
+        entries: report.entries.map((entry) => toEntry(entry, options)),
+        totalTokens: report.totalTokens,
+        truncated: report.truncated,
+      };
     },
 
     async search(query, limit) {
       return searchHits({ query, limit });
     },
 
-    /**
-     * Ranked lookup in another project/agent's memory: the service scopes the
-     * query to the requested project/agent, so this is the hosted path for
-     * cross-referencing a sibling project. A key that lacks read access to that
-     * scope degrades to [] rather than failing the turn.
-     */
-    async searchProject({ projectId, agentId, query, limit }) {
-      return searchHits({ query, limit, projectId: projectId ?? options.projectId, agentId: agentId ?? options.agentId });
+    async searchProject({ projectId, agentId, teamId, query, limit }) {
+      return searchHits({ query, limit, projectId: projectId ?? options.projectId, agentId: agentId ?? options.agentId, teamId });
     },
 
     async postTurnAsync(turn) {
+      // Queue the write if circuit is open, otherwise send with retry
+      const payload = {
+        userMessage: clipTurnField(turn.userMessage),
+        assistantResponse: clipTurnField(turn.assistantResponse),
+        ...(turn.sessionId === undefined ? {} : { sessionId: turn.sessionId }),
+        ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
+        ...(options.agentId !== undefined ? { agentId: options.agentId } : {}),
+        ...(turn.projectId === undefined ? {} : { projectId: turn.projectId }),
+        ...(turn.agentId === undefined ? {} : { agentId: turn.agentId }),
+      };
+
+      if (warmCircuitBreaker.getState() === "OPEN") {
+        // Queue the write for later
+        await writeQueue.enqueue({ type: "postTurnAsync", payload });
+        failure = "circuit open - write queued";
+        return;
+      }
+
       try {
-        await warm.turns.learn({
-          userMessage: clipTurnField(turn.userMessage),
-          assistantResponse: clipTurnField(turn.assistantResponse),
-          ...(turn.sessionId === undefined ? {} : { sessionId: turn.sessionId }),
-          ...(turn.projectId === undefined ? {} : { projectId: turn.projectId }),
-          ...(turn.agentId === undefined ? {} : { agentId: turn.agentId }),
-        });
+        await withWarmResilience(() => warm.turns.learn(payload));
         failure = null;
       } catch (error) {
-        // Background work, so a miss is not worth a retry: the next turn tries
-        // again, and the fact is still in the transcript.
+        // Queue for later if failed
+        await writeQueue.enqueue({ type: "postTurnAsync", payload });
         note("turns.learn", error);
       }
     },
@@ -307,28 +398,12 @@ export const hostedMemory = (options: HostedMemoryOptions): HostedMemory => {
       // the self-model too — failing both would report one 403 as a dead
       // service, which is exactly the wrong thing to tell someone debugging.
       const [stats, selfModel] = await Promise.all([
-        settled(() => warm.stats.get()),
-        settled(() => warm.selfModel.get()),
+        withWarmResilience(() => warm.stats.get()) as Promise<any>,
+        withWarmResilience(() => warm.selfModel.get()) as Promise<any>,
       ]);
 
-      if (!stats.ok && !selfModel.ok) {
-        note("stats.get", stats.error);
-        const empty: MemoryDescription = {
-          backend: "hosted",
-          location: options.baseUrl,
-          turnsProcessed: null,
-          counts: { L1: 0, L2: 0, L3: 0 },
-          held: [],
-          heldNote: "unavailable while the service cannot be reached",
-          activeTensions: [],
-          domains: [],
-          degraded: failure,
-        };
-        return empty;
-      }
-
+      // withWarmResilience throws on failure, so if we reach here both are valid
       failure = null;
-      const denied = !stats.ok ? stats.error : !selfModel.ok ? selfModel.error : null;
 
       const base: MemoryDescription = {
         backend: "hosted",
@@ -340,97 +415,175 @@ export const hostedMemory = (options: HostedMemoryOptions): HostedMemory => {
         held: [],
         heldNote: "not reported by the service",
         activeTensions: [],
-        domains: selfModel.ok
-          ? Object.entries(selfModel.value.domains).map(([domain, capability]) => ({
-              domain,
-              reliability: capability.reliabilityScore,
-              samples: capability.sampleCount,
-            }))
-          : [],
-        // A denied scope is not a sick backend, but it is the one thing standing
-        // between this user and the numbers, so it is named rather than hidden.
-        degraded: denied === null ? null : describeFailure(denied),
+        domains: Object.entries(selfModel.domains as Record<string, { reliabilityScore: number; sampleCount: number }>).map(([domain, capability]) => ({
+          domain,
+          reliability: capability.reliabilityScore,
+          samples: capability.sampleCount,
+        })),
+        degraded: null,
       };
-
-      if (!stats.ok) return base;
 
       return {
         ...base,
         counts: {
-          L1: stats.value.memories.byTier.L1 ?? 0,
-          L2: stats.value.memories.byTier.L2 ?? 0,
-          L3: stats.value.memories.byTier.L3 ?? 0,
+          L1: stats.memories.byTier.L1 ?? 0,
+          L2: stats.memories.byTier.L2 ?? 0,
+          L3: stats.memories.byTier.L3 ?? 0,
         },
         // `stats` already carries the recent list, so reading what is held
         // costs no extra round trip. It is recent rather than complete, and
         // the label says so rather than implying the cache is this short.
-        held: stats.value.recent.map((memory) => ({ content: memory.content, domains: memory.domains })),
+        held: stats.recent.map((memory: { content: string; domains: string[] }) => ({ content: memory.content, domains: memory.domains })),
         heldNote: "most recent, as the service reports them",
-        activeTensions: stats.value.activeTensions.map(toTension),
+        activeTensions: stats.activeTensions.map(toTension),
       };
     },
 
-    async remember(entry) {
+    async addMemory(item, tier) {
+      const payload = {
+        items: [
+          {
+            content: item.content,
+            ...(item.metadata.domains === undefined ? {} : { domains: item.metadata.domains }),
+            ...((item.tier as string) === "episodic" ? {} : { tier: item.tier as "L1" | "L2" | "L3" }),
+            projectId: options.projectId ?? "default",
+            agentId: options.agentId ?? "default",
+          },
+        ],
+        ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+        ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
+        ...(options.agentId !== undefined ? { agentId: options.agentId } : {}),
+      };
+
+      if (warmCircuitBreaker.getState() === "OPEN") {
+        await writeQueue.enqueue({ type: "remember", payload });
+        failure = "circuit open - write queued";
+        return;
+      }
+
       try {
-        const content = entry.content.trim();
-        if (!content) return { stored: [], merged: false };
-        // The service reconciles server-side: a restatement comes back under
-        // `mergedInto` with no new row, which is why the write is asked for as a
-        // list. `stored` is therefore empty on a fold rather than a failure, and
-        // the two are reported differently on purpose.
-        const result = await warm.memories.create({
-          items: [
-            {
-              content,
-              ...(entry.domains === undefined ? {} : { domains: entry.domains }),
-              ...(entry.tier === undefined ? {} : { tier: entry.tier }),
-              projectId: options.projectId ?? "default",
-              agentId: options.agentId ?? "default",
-            },
-          ],
-          ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
-          ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
-          ...(options.agentId !== undefined ? { agentId: options.agentId } : {}),
-        });
+        await withWarmResilience(() => warm.memories.create(payload));
+        failure = null;
+      } catch (error) {
+        await writeQueue.enqueue({ type: "remember", payload });
+        note("memories.create", error);
+      }
+    },
+
+async remember(entry) {
+      const tier = entry.tier as string;
+      const validTier = tier === "episodic" ? undefined : tier as "L1" | "L2" | "L3" | undefined;
+      const item = {
+        content: entry.content.trim(),
+        projectId: options.projectId ?? "default",
+        agentId: options.agentId ?? "default",
+      } as import("cogmemory").RememberRequest["items"][number];
+      if (entry.domains !== undefined) item.domains = entry.domains;
+      if (validTier !== undefined) item.tier = validTier;
+      else delete item.tier;
+
+      const payload = {
+        items: [item] as import("cogmemory").RememberRequest["items"],
+        ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+        ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
+        ...(options.agentId !== undefined ? { agentId: options.agentId } : {}),
+      };
+
+      if (warmCircuitBreaker.getState() === "OPEN") {
+        await writeQueue.enqueue({ type: "remember", payload });
+        failure = "circuit open - write queued";
+        return { stored: [], merged: false };
+      }
+
+      try {
+        const result = await withWarmResilience(() => warm.memories.create(payload));
         failure = null;
         return {
           stored: result.stored.map((memory) => memory.id),
           merged: result.stored.length === 0 && result.mergedInto.length > 0,
         };
       } catch (error) {
-        // Most often a key without `memories:write`. Naming the scope is the
-        // difference between a fixable message and a shrug.
+        await writeQueue.enqueue({ type: "remember", payload });
         note("memories.create", error);
         return { stored: [], merged: false };
       }
     },
 
     async forget(id) {
+      if (warmCircuitBreaker.getState() === "OPEN") {
+        await writeQueue.enqueue({ type: "forget", payload: id });
+        failure = "circuit open - write queued";
+        return false;
+      }
+
       try {
-        const result = await warm.memories.remove(id);
+        const result = await withWarmResilience(() => warm.memories.remove(id));
         failure = null;
         return result.deleted;
       } catch (error) {
         // As with `resolveTension`, a 404 is the caller's answer, not a backend
         // failure: the id was stale and the service is fine.
         if (error instanceof CognitiveMemoryError && error.isNotFoundError()) return false;
+        await writeQueue.enqueue({ type: "forget", payload: id });
         note("memories.remove", error);
         return false;
       }
     },
 
     async resolveTension(id, resolution) {
+      const payload = { id, resolution: { resolvedBy: resolution.resolvedBy, pattern: resolution.pattern } };
+
+      if (warmCircuitBreaker.getState() === "OPEN") {
+        await writeQueue.enqueue({ type: "resolveTension", payload });
+        failure = "circuit open - write queued";
+        return false;
+      }
+
       try {
-        await warm.tensions.resolve(id, { resolvedBy: resolution.resolvedBy, pattern: resolution.pattern });
+        await withWarmResilience(() => warm.tensions.resolve(id, { resolvedBy: resolution.resolvedBy, pattern: resolution.pattern }));
         failure = null;
         return true;
       } catch (error) {
         // A missing tension is the caller's answer, not a backend failure: the id
         // was wrong and the service is fine.
         if (error instanceof CognitiveMemoryError && error.isNotFoundError()) return false;
+        await writeQueue.enqueue({ type: "resolveTension", payload });
         note("tensions.resolve", error);
         return false;
       }
+    },
+
+    async getMemoryBodies(ids) {
+      // Hosted backend: not yet implemented, would need a new API endpoint
+      // For now, return empty map - bodies will be fetched on next turn
+      return new Map();
+    },
+
+    async getSnapshot() {
+      // Hosted backend: not yet implemented, would need a new API endpoint
+      // Return empty snapshot for now
+      return {
+        l0: { tensions: [], selfModel: { domains: {}, calibrationFactor: 1, activeDomains: [] }, activeTaskTrace: "" },
+        l1: [],
+        l2: [],
+        l3: [],
+        episodic: [],
+        stats: { totalTurnsProcessed: 0, predictionsHit: 0, predictionsTotal: 0, tensionsDetected: 0 },
+      };
+    },
+
+    async compactL3() {
+      // Hosted backend doesn't support compaction directly
+      return null;
+    },
+
+    // Expose circuit breaker state for debugging
+    getCircuitBreakerState() {
+      return {
+        hot: hotCircuitBreaker.getState(),
+        warm: warmCircuitBreaker.getState(),
+        queueSize: writeQueue.size,
+      };
     },
   };
 };

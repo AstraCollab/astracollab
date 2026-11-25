@@ -65,9 +65,27 @@ export {
   CANDIDATE_FLOOR,
   COLLAPSE_THRESHOLD,
   MAX_CANDIDATES,
-  PROMOTE_THRESHOLD
+  PROMOTE_THRESHOLD,
+  hybridScore,
+  hybridScoreBatch,
+  DEFAULT_LEXICAL_WEIGHT,
+  DEFAULT_SEMANTIC_WEIGHT,
 } from "./cognitive"
-export type { FastGateResult, DeterministicMemory } from "./cognitive"
+export type { FastGateResult, DeterministicMemory, HybridScoreResult } from "./cognitive"
+
+// Embedding providers
+export {
+  OnnxEmbeddingProvider,
+  HttpEmbeddingProvider,
+  NoOpEmbeddingProvider,
+  createEmbeddingProvider,
+  cosineSimilarity,
+  normalizeVector,
+} from "./cognitive/embeddings"
+export type {
+  EmbeddingProvider,
+  EmbeddingConfig,
+} from "./cognitive/embeddings"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -131,5 +149,5 @@ export type {
   ArbiterEvaluationResult,
   ArbiterFn,
   CognitiveMemoryOptions,
-  CognitiveMemoryStateSnapshot
+  CognitiveMemoryStateSnapshot,
 } from "./cognitive"

@@ -141,6 +141,7 @@ export {
 	type SessionTaskLedger,
 	type SessionStepUsage,
 	type SessionUsage,
+	type ReasoningTraceEntry,
 } from "./session.js";
 export {
 	createWebFetchTool,
@@ -231,6 +232,17 @@ export {
 	type ArbiterFn,
 	type CognitiveMemoryOptions,
 	type CognitiveMemoryStateSnapshot,
+	// Episodic memory
+	type EpisodicMemory,
+	type EpisodicStep,
+	type EpisodicStepOutcome,
+	// Embedding providers
+	type EmbeddingProvider,
+	OnnxEmbeddingProvider,
+	HttpEmbeddingProvider,
+	NoOpEmbeddingProvider,
+	createEmbeddingProvider,
+	type EmbeddingConfig,
 } from "cogmemory";
 
 export {

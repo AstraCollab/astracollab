@@ -2,11 +2,62 @@
  * Cognitive Memory types and contracts for not-another-harness.
  */
 
-export type MemoryTier = "L0" | "L1" | "L2" | "L3";
+export type MemoryTier = "L0" | "L1" | "L2" | "L3" | "episodic" | "team";
 
 export type TensionStatus = "active" | "latent" | "resolved";
 
 export type TensionImpact = "low" | "medium" | "critical";
+
+export type EpisodicStepOutcome = "success" | "failure" | "partial";
+
+export interface EpisodicStep {
+  /** What was attempted (tool call, code change, hypothesis, etc.) */
+  action: string;
+  /** The reasoning behind this step */
+  thought?: string;
+  /** Outcome of the step */
+  outcome: EpisodicStepOutcome;
+  /** What was observed (error message, test result, etc.) */
+  observation?: string;
+  /** Files touched or examined */
+  files?: string[];
+  /** Timestamp when this step occurred */
+  timestamp: number;
+  /** Duration in milliseconds (if measurable) */
+  durationMs?: number;
+}
+
+export interface EpisodicMemory {
+  id: string;
+  /** Human-readable title/summary of the debugging session */
+  title: string;
+  /** The problem being debugged */
+  problem: string;
+  /** Steps taken during debugging */
+  steps: EpisodicStep[];
+  /** Final resolution if solved */
+  resolution?: {
+    summary: string;
+    rootCause: string;
+    fix: string;
+  };
+  /** Tags for categorization */
+  tags: string[];
+  /** Project this episode belongs to */
+  projectId: string;
+  /** Agent that created this episode */
+  agentId: string;
+  /** Type of agent (e.g., "coding", "research", "support") */
+  agentType?: string;
+  /** When this episode was started */
+  startedAt: number;
+  /** When this episode was completed/resolved */
+  completedAt?: number;
+  /** Whether the problem was resolved */
+  resolved: boolean;
+  /** Related memories (semantic memory ids) */
+  relatedMemoryIds?: string[];
+}
 
 export interface KnowledgeTension {
   id: string;
@@ -91,6 +142,18 @@ export interface MemoryItem {
   agentId: string;
   /** Type of agent (e.g., "coding", "research", "support"). Optional. */
   agentType?: string;
+/** Team ID for team-scoped memories. Optional. */
+  teamId?: string
+  /** Access Control List for team-scoped memories. Optional. */
+  acl?: {
+    owner: string
+    entries: Array<{
+      teamId: string
+      accessLevel: "read" | "write" | "admin"
+      agentIds?: string[]
+    }>
+    publicRead?: boolean
+  }
 }
 
 /** Why a memory ended up in the prompt — the thing you tune once you log it. */
@@ -155,6 +218,12 @@ export interface TrajectoryPrediction {
   confidence: number;
 }
 
+export interface HybridScoreResult {
+  score: number;
+  lexical: number;
+  semantic: number;
+}
+
 export interface ArbiterEvaluationResult {
   promotions: Array<{
     memoryId: string;
@@ -198,6 +267,12 @@ export type ArbiterFn = (params: {
   agentId: string;
   /** Agent type context (optional) */
   agentType?: string;
+  /** Tool calls made in this turn (for trajectory prediction) */
+  recentToolCalls?: Array<{ name: string; input?: Record<string, unknown> }>;
+  /** File paths read or written in this turn (for trajectory prediction) */
+  recentFilePaths?: string[];
+  /** Git status: uncommitted files, for predicting where work continues */
+  gitUncommittedFiles?: string[];
 }) => Promise<ArbiterEvaluationResult>;
 
 export interface CognitiveMemoryOptions {
@@ -209,8 +284,12 @@ export interface CognitiveMemoryOptions {
   agentType?: string;
   /** Maximum token budget for L0 (default: 2000) */
   maxL0Tokens?: number;
-  /** Maximum token budget for L1 hot cache (default: 8000) */
+  /** Maximum token budget for L1 hot cache (default: matches maxTotalTokens, 2000) */
   maxL1Tokens?: number;
+  /** Maximum token budget for L2 warm store (default: 20000) */
+  maxL2Tokens?: number;
+  /** Maximum token budget for L3 cold archive (default: 50000) */
+  maxL3Tokens?: number;
   /** Ceiling on everything injected into a single prompt (index + bodies). Default 2000. */
   maxTotalTokens?: number;
   /** Custom Arbiter evaluator function (e.g. powered by Jev, Gemini Flash, or local model) */
@@ -248,6 +327,32 @@ export interface CognitiveMemoryOptions {
   }>;
   /** Persistence callback to save L2/L3 state */
   onPersist?: (state: CognitiveMemoryStateSnapshot) => Promise<void> | void;
+  /** Optional embedding provider for semantic recall. If provided, embeddings are generated for new memories and used in hybrid search scoring. */
+  embeddingProvider?: import("./embeddings.js").EmbeddingProvider;
+  /** Weight for lexical score in hybrid search (default: 0.7) */
+  lexicalWeight?: number;
+  /** Weight for semantic score in hybrid search (default: 0.3) */
+  semanticWeight?: number;
+  /** Compaction/summarization options for L3 archive */
+  compaction?: {
+    /** Model to use for summarization (required for compaction to work) */
+    model?: import("ai").LanguageModel;
+    /** Minimum cluster size to trigger summarization (default: 20) */
+    minClusterSize?: number;
+    /** Maximum L3 items before auto-compaction (default: 500) */
+    autoCompactThreshold?: number;
+    /** How often to run auto-compaction in turns (default: 50) */
+    autoCompactInterval?: number;
+  };
+  /** Episodic memory options for debugging sessions */
+  episodic?: {
+    /** Maximum number of episodic memories to retain (default: 1000) */
+    maxEpisodes?: number;
+    /** Auto-record debugging sessions when task_ledger is active (default: true) */
+    autoRecord?: boolean;
+    /** Minimum steps to consider a session worth recording (default: 3) */
+    minSteps?: number;
+  };
 }
 
 export interface CognitiveMemoryStateSnapshot {
@@ -259,6 +364,7 @@ export interface CognitiveMemoryStateSnapshot {
   l1: MemoryItem[];
   l2: MemoryItem[];
   l3: MemoryItem[];
+  episodic: EpisodicMemory[];
   stats: {
     totalTurnsProcessed: number;
     predictionsHit: number;

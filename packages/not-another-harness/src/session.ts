@@ -25,6 +25,20 @@ type ResetEntry = {
 };
 
 /**
+ * One step of reasoning trace: what the model thought, what it did, what it saw.
+ *
+ * Only populated when `task_ledger` is active for the turn. Stored in a
+ * sidecar file (`<file>.reasoning.json`) so it survives across sessions without
+ * polluting the model-visible transcript.
+ */
+export type ReasoningTraceEntry = {
+	step: number;
+	thought: string;
+	action: { tool: string; input: unknown } | null;
+	observation: string | null;
+};
+
+/**
  * Cumulative counters for the session as it stands, written after every turn.
  *
  * They live in the transcript file because that is the only thing a resumed
@@ -259,12 +273,15 @@ export type JsonlSessionStore = {
 	loadStepUsage(): Promise<SessionStepUsage[]>;
 	loadTaskLedger(): Promise<SessionTaskLedger | null>;
 	saveTaskLedger(ledger: SessionTaskLedger | null): Promise<void>;
+	loadReasoningTrace(): Promise<ReasoningTraceEntry[] | null>;
+	saveReasoningTrace(trace: ReasoningTraceEntry[]): Promise<void>;
 	fork(destination: string): Promise<JsonlSessionStore>;
 	path: string;
 };
 
 export const createJsonlSessionStore = (file: string): JsonlSessionStore => {
 	const taskFile = `${file}.task.json`;
+	const reasoningFile = `${file}.reasoning.json`;
 	let tailId: string | null = null;
 	let pending: Promise<void> = Promise.resolve();
 
@@ -503,6 +520,35 @@ export const createJsonlSessionStore = (file: string): JsonlSessionStore => {
 				await fs.rename(temporary, taskFile);
 			}),
 
+		loadReasoningTrace: (): Promise<ReasoningTraceEntry[] | null> =>
+			serialize(async () => {
+				try {
+					const parsed: unknown = JSON.parse(
+						await fs.readFile(reasoningFile, "utf8"),
+					);
+					if (Array.isArray(parsed)) return parsed as ReasoningTraceEntry[];
+					return null;
+				} catch {
+					return null;
+				}
+			}),
+
+		saveReasoningTrace: (trace): Promise<void> =>
+			serialize(async () => {
+				if (trace.length === 0) {
+					await fs.rm(reasoningFile, { force: true });
+					return;
+				}
+				await fs.mkdir(nodePath.dirname(reasoningFile), { recursive: true });
+				const temporary = `${reasoningFile}.${randomUUID()}.tmp`;
+				await fs.writeFile(
+					temporary,
+					`${JSON.stringify(trace, null, 2)}\n`,
+					"utf8",
+				);
+				await fs.rename(temporary, reasoningFile);
+			}),
+
 		fork: async (destination) => {
 			const branch = createJsonlSessionStore(destination);
 			const messages = await serialize(async () => {
@@ -535,6 +581,16 @@ export const createJsonlSessionStore = (file: string): JsonlSessionStore => {
 						return null;
 					}
 				}),
+			);
+			await branch.saveReasoningTrace(
+				await serialize(async () => {
+					try {
+						const parsed = JSON.parse(await fs.readFile(reasoningFile, "utf8"));
+						return Array.isArray(parsed) ? parsed : null;
+					} catch {
+						return null;
+					}
+				}) ?? [],
 			);
 			return branch;
 		},

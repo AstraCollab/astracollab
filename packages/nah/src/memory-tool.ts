@@ -12,6 +12,13 @@ import { tool, type Tool } from "ai";
 import { z } from "zod";
 import type { SessionMemory } from "./memory-backend.js";
 
+/** Parse query for @projectName/query syntax. Returns { projectId, query } or null if not matched. */
+const parseProjectQuery = (query: string): { projectId: string; query: string } | null => {
+  const match = query.match(/^@([a-zA-Z0-9_-]+)\/(.+)$/);
+  if (!match) return null;
+  return { projectId: match[1]!, query: match[2]! };
+};
+
 export const createRecallTool = (getMemory: () => SessionMemory | undefined): Tool =>
   tool({
     description:
@@ -19,6 +26,7 @@ export const createRecallTool = (getMemory: () => SessionMemory | undefined): To
       "By default it searches this project; pass `projectId` (and `agentId` when the " +
       "project scopes memories by agent) to cross-reference another project — the shared " +
       "library, the deploy config, or another team's conventions. " +
+      "You can also use `@projectName/query` syntax in the query string to search a specific project. " +
       "Use it when the user refers to something established earlier (a URL, id, host, path, " +
       "naming rule, or constraint) and it is not in the current conversation, or when you are " +
       "about to contradict something you were told before. It searches what you were actually " +
@@ -27,7 +35,7 @@ export const createRecallTool = (getMemory: () => SessionMemory | undefined): To
       query: z
         .string()
         .min(2)
-        .describe("What to look for, in your own words, e.g. \"staging build id\" or \"file naming\""),
+        .describe("What to look for, in your own words, e.g. \"staging build id\" or \"file naming\". Use @projectName/query to search another project."),
       limit: z.number().int().min(1).max(20).optional().describe("Max results (default 6)"),
       projectId: z
         .string()
@@ -37,17 +45,28 @@ export const createRecallTool = (getMemory: () => SessionMemory | undefined): To
         .string()
         .optional()
         .describe("Which agent's memories within that project (default \"default\"). Only needed when the other project scopes memories by agent."),
+      teamId: z
+        .string()
+        .optional()
+        .describe("Search team-scoped memories instead of project-scoped, e.g. a shared team library."),
     }),
-    execute: async ({ query, limit, projectId, agentId }) => {
+    execute: async ({ query, limit, projectId, agentId, teamId }) => {
       const memory = getMemory();
       if (!memory) return "No memory is available in this session.";
+
+      // Parse @projectName/query syntax
+      const parsed = parseProjectQuery(query);
+      if (parsed) {
+        projectId = parsed.projectId;
+        query = parsed.query;
+      }
 
       // The adapters absorb their own failures, so this is [] rather than a
       // thrown error: a backend that is down must not look like a tool the model
       // misused. The empty answer below tells it what to say instead of guessing.
       const results =
-        projectId !== undefined || agentId !== undefined
-          ? await memory.searchProject({ projectId, agentId, query, limit })
+        projectId !== undefined || agentId !== undefined || teamId !== undefined
+          ? await memory.searchProject({ projectId, agentId, teamId, query, limit })
           : await memory.search(query, limit ?? 6);
       if (results.length === 0) {
         return `No stored memory matches "${query}". If you were not told, say so rather than guessing.`;
@@ -104,6 +123,21 @@ export const createRememberTool = (getMemory: () => SessionMemory | undefined): 
         .enum(["L1", "L2", "L3"])
         .optional()
         .describe("L1 (default) is pre-staged into every turn; L2 is recalled on demand; L3 is the archive"),
+      teamId: z.string().optional().describe("Team ID for team-scoped memories. Optional."),
+      acl: z
+        .object({
+          owner: z.string(),
+          entries: z.array(
+            z.object({
+              teamId: z.string(),
+              accessLevel: z.enum(["read", "write", "admin"]),
+              agentIds: z.array(z.string()).optional(),
+            })
+          ),
+          publicRead: z.boolean().optional(),
+        })
+        .optional()
+        .describe("Access Control List for team-scoped memories. Optional."),
       replaces: z
         .array(z.string())
         .max(10)
@@ -113,7 +147,7 @@ export const createRememberTool = (getMemory: () => SessionMemory | undefined): 
             "changes an earlier fact, or when a fact you were told turns out to be wrong.",
         ),
     }),
-    execute: async ({ content, domains, tier, replaces }) => {
+    execute: async ({ content, domains, tier, teamId, acl, replaces }) => {
       const memory = getMemory();
       if (!memory) return "No memory is available in this session.";
 
@@ -137,6 +171,8 @@ export const createRememberTool = (getMemory: () => SessionMemory | undefined): 
         content,
         ...(domains === undefined ? {} : { domains }),
         ...(tier === undefined ? {} : { tier }),
+        ...(teamId === undefined ? {} : { teamId }),
+        ...(acl === undefined ? {} : { acl }),
       });
 
       if (result.merged) {

@@ -171,6 +171,10 @@ export interface MemoryEngineService {
     readonly userMessage: string
     readonly assistantResponse: string
     readonly sessionId?: string | undefined
+    /** Project this turn belongs to. */
+    readonly projectId?: string | undefined
+    /** Agent processing this turn. */
+    readonly agentId?: string | undefined
   }) => Effect.Effect<LearnOutcome, StorageFailure | InvalidRequest>
 
   readonly listTensions: (
@@ -734,7 +738,9 @@ const planContext: MemoryEngineService["planContext"] = (input) =>
           content: statement.content,
           domains: statement.domains,
           source: statement.source,
-          ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId })
+          ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+          ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
+          ...(input.agentId === undefined ? {} : { agentId: input.agentId })
         }).pipe(Effect.result)
 
         if (Result.isFailure(result)) {

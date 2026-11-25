@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import * as nodePath from "node:path";
-import type { ModelMessage } from "ai";
-import { detectMemoryTriggers } from "./memory-injection.js";
+import type { LanguageModel, ModelMessage } from "ai";
+import { generateText } from "ai";
+import { detectMemoryTriggers, detectMissedTriggers } from "./memory-injection.js";
+import { proceduralMemory } from "./procedural-memory.js";
 import {
   createCodingTools,
   createJsonlSessionStore,
@@ -13,6 +15,7 @@ import {
   type HarnessRunResult,
   type JsonlSessionStore,
   type MemoryInjectionReport,
+  type ReasoningTraceEntry,
   type SessionTaskLedger,
   type WorkspaceSnapshot,
 } from "not-another-harness";
@@ -197,6 +200,22 @@ export type SessionState = {
    * and a turn then behaves exactly as it did before any of this existed.
    */
   studio?: import("./telemetry-export.js").StudioTelemetry | null;
+  /** The Gateway this session reports to, if one is running. */
+  gateway?: import("./telemetry-export.js").StudioTelemetry | null;
+
+  /** Tool calls made in the current turn (for trajectory prediction). */
+  recentToolCalls?: Array<{ name: string; input?: Record<string, unknown> }>;
+
+  /** Reasoning trace for the current turn (thought → action → observation). */
+  reasoningTrace?: Array<{
+    step: number;
+    thought: string;
+    action: { tool: string; input: unknown } | null;
+    observation: string | null;
+  }>;
+
+  /** Procedural memory suggestions for workflow creation. */
+  proceduralSuggestions?: string[];
 };
 
 export type StepRecovery = {
@@ -300,6 +319,8 @@ export const composeTurnRequest = (
 export type ResolvedInjection = {
   text: string;
   report: MemoryInjectionReport;
+  /** Promise that resolves when triggered memory bodies are ready for late injection. */
+  bodiesPromise?: Promise<Map<string, string>>;
 };
 
 const NO_INJECTION: ResolvedInjection = {
@@ -330,7 +351,20 @@ export const resolveInjection = async (
     const forced = await detectMemoryTriggers(memory, prompt, state.messages);
     const report = await memory.planInjection({ userMessage: prompt, forceFull: forced });
     state.memoryInjectionLog?.record(report);
-    return { text: report.text, report };
+
+    // Async-fetch bodies for triggered memories whose bodies weren't included inline.
+    // This keeps TTFT low: the index goes in the prompt now, bodies arrive later via steer().
+    const bodylessTriggeredIds = report.entries
+      .filter((e) => e.body === undefined && (e.reason === "trigger" || forced.includes(e.id)))
+      .map((e) => e.id);
+
+    return {
+      text: report.text,
+      report,
+      ...(bodylessTriggeredIds.length > 0
+        ? { bodiesPromise: memory.getMemoryBodies(bodylessTriggeredIds) }
+        : {}),
+    };
   } catch (error) {
     if (process.env.NAH_MEMORY_DEBUG === "1") {
       console.log(`  [memory] injection failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -392,21 +426,44 @@ export const nameFromPrompt = (prompt: string): string | null => {
  * user send input while the turn is still in flight; both land at the next step
  * boundary rather than cutting off the model call that is currently streaming.
  */
-export const runTurn = (
+export const runTurn = async (
   state: SessionState,
   prompt: string,
   hooks: TurnHooks = {},
   injection?: ResolvedInjection,
-): {
+): Promise<{
   events: AsyncIterable<HarnessEvent>;
   done: Promise<HarnessRunResult>;
   steer: (text: string) => boolean;
   followUp: (text: string) => boolean;
   pending: () => { steer: readonly string[]; followUp: readonly string[] };
-} => {
+}> => {
   if (!state.model) {
     throw new Error("No model is configured. Set a provider API key, then choose a model with /model <provider:model-id>.");
   }
+
+  /**
+   * Auto-compact when the transcript exceeds the token threshold, so long runs
+   * don't blow past the context window mid-turn.
+   */
+  const estimatedTokens = state.messages.reduce((sum, m) => {
+    const text = typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((p: { type?: string; text?: string }) => p.type === "text" ? (p.text ?? "") : "").join("") : "";
+    return sum + Math.ceil(text.length / 4);
+  }, 0);
+  if (estimatedTokens > AUTO_COMPACT_THRESHOLD_TOKENS && state.messages.length >= 4) {
+    const compacted = await smartCompactSession({
+      messages: state.messages,
+      model: state.model.model,
+      system: state.system,
+      preview: false,
+      smart: true,
+    });
+    if (compacted) {
+      await state.store?.replace(compacted.messages);
+      state.messages = compacted.messages;
+    }
+  }
+
   const before = state.messages.length;
   /** The agent may name the session itself via name_session; if it does not, name it from the first prompt. */
   const firstTurn = state.turns === 0;
@@ -534,11 +591,10 @@ export const runTurn = (
     },
   });
 
+  let result: HarnessRunResult;
+  let assistantText = "";
   const done = (async () => {
-    let result: HarnessRunResult;
-    try {
-      result = await run.result;
-    } finally {
+    result = await run.result;
       const unfinishedStep = activeStep as ActiveStepSnapshot | null;
       if (unfinishedStep) {
         let after: WorkspaceSnapshot | null = null;
@@ -573,7 +629,6 @@ export const runTurn = (
       if (state.undoHistory.length > UNDO_HISTORY_CAP) {
         state.undoHistory = state.undoHistory.slice(-UNDO_HISTORY_CAP);
       }
-    }
     // A held tool call ends the run; it is not a finish. Recorded here, where
     // the result is first in hand, because `done` resolves to the result and
     // every host currently ignores that value.
@@ -611,20 +666,21 @@ export const runTurn = (
         await saveSessionName(state.store, name).catch(() => undefined);
       }
     }
-    // Fire CognitiveMemory post-turn async evaluation without blocking
-    if (state.cognitiveMemory) {
-      const assistantText = result.messages
-        .filter((m) => m.role === "assistant")
-        .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
-        .join("\n");
-      void state.cognitiveMemory.postTurnAsync({
-        userMessage: prompt,
-        assistantResponse: assistantText,
-        sessionId: sessionIdFor(state),
-      }).catch(() => undefined);
-    }
+    assistantText = result.messages
+      .filter((m) => m.role === "assistant")
+      .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
+      .join("\n");
     return result;
   })();
+
+  // Check for procedural memory suggestions after turn completes
+  if (state.turns > 0) {
+    const suggestions = proceduralMemory.checkForSuggestions(state.turns);
+    if (suggestions.length > 0) {
+      // Store suggestions for next turn display
+      state.proceduralSuggestions = suggestions;
+    }
+  }
 
   /**
    * Captured before the turn runs, not read per event: awaiting inside the
@@ -633,8 +689,83 @@ export const runTurn = (
    */
   const turnNumber = state.turns + 1;
 
+  // Initialize reasoning trace for this turn (when task_ledger is active)
+  if (state.taskLedger) {
+    state.reasoningTrace = [];
+  }
+
+  // Collect tool calls and file paths for trajectory prediction
+  const recentToolCalls: Array<{ name: string; input?: Record<string, unknown> }> = [];
+  const recentFilePaths: string[] = [];
+
   const events = (async function* () {
+    let toolCallOccurred = false;
+    let lateBodiesInjected = false;
+
+    // Wait for late memory bodies and inject via steer if they arrive before first tool call
+    if (injection?.bodiesPromise) {
+      (async () => {
+        try {
+          const bodies = await injection.bodiesPromise;
+          if (bodies && bodies.size > 0 && !toolCallOccurred && !lateBodiesInjected) {
+            // Build injection text for late bodies
+            let lateText = "";
+            for (const [id, body] of bodies) {
+              lateText += `\n### Late Memory Body (triggered)\n${body}\n`;
+            }
+            if (lateText) {
+              run.steer(lateText);
+              lateBodiesInjected = true;
+            }
+          }
+        } catch {
+          // Ignore late body injection errors
+        }
+      })();
+    }
+
     for await (const event of run.events) {
+      // Collect tool calls for trajectory prediction
+      if (event.type === "tool-call") {
+        toolCallOccurred = true;
+        recentToolCalls.push({ name: event.toolName, input: event.input as Record<string, unknown> });
+        // Record for procedural memory pattern detection
+        proceduralMemory.recordToolCall({ name: event.toolName, input: event.input as Record<string, unknown>, timestamp: Date.now() });
+        // Extract file paths from tool input
+        if (event.input && typeof event.input === "object") {
+          const input = event.input as Record<string, unknown>;
+          for (const key of ["path", "file_path", "filePath"]) {
+            const val = input[key];
+            if (typeof val === "string") recentFilePaths.push(val);
+          }
+        }
+        // Record action for reasoning trace when task_ledger is active
+        if (state.taskLedger && state.reasoningTrace) {
+          state.reasoningTrace.push({
+            step: event.step,
+            thought: "",
+            action: { tool: event.toolName, input: event.input },
+            observation: null,
+          });
+        }
+      }
+
+      // Accumulate thought (text-delta) for reasoning trace
+      if (event.type === "text-delta" && state.taskLedger && state.reasoningTrace) {
+        const lastEntry = state.reasoningTrace[state.reasoningTrace.length - 1];
+        if (lastEntry) {
+          lastEntry.thought += event.text;
+        }
+      }
+
+      // Record observation for reasoning trace
+      if (event.type === "tool-result" && state.taskLedger && state.reasoningTrace) {
+        const lastEntry = state.reasoningTrace[state.reasoningTrace.length - 1];
+        if (lastEntry) {
+          lastEntry.observation = event.output;
+        }
+      }
+
       /**
        * Per-step accounting, written as it happens.
        *
@@ -665,6 +796,24 @@ export const runTurn = (
       }
       hooks.onEvent?.(event);
       yield event;
+    }
+    // Trajectory prefetch hook: after all turn events have been processed,
+    // call postTurnAsync with recentToolCalls/recentFilePaths so CognitiveMemory
+    // can predict the next turn's trajectory and pre-promote prefetchMemoryIds
+    // to L1 before the next turn.
+    if (state.cognitiveMemory) {
+      void state.cognitiveMemory.postTurnAsync({
+        userMessage: prompt,
+        assistantResponse: assistantText,
+        sessionId: sessionIdFor(state),
+        recentToolCalls,
+        recentFilePaths,
+      }).catch(() => undefined);
+    }
+    // Persist reasoning trace so it survives across sessions. Only meaningful
+    // when task_ledger was active (trace only exists then).
+    if (state.reasoningTrace && state.reasoningTrace.length > 0 && state.store) {
+      void state.store.saveReasoningTrace(state.reasoningTrace).catch(() => undefined);
     }
   })();
 
@@ -906,5 +1055,315 @@ export const resumeSession = async (state: SessionState): Promise<boolean> => {
   state.cacheReadTokens = usage.cacheReadTokens ?? 0;
   state.cacheWriteTokens = usage.cacheWriteTokens ?? 0;
   state.spendUsd = usage.spendUsd ?? 0;
+
+  /**
+   * Session-aware context priming: inject a short summary of recent work so the
+   * resumed model knows what was happening without replaying the whole transcript.
+   * Only for resumed sessions (--continue / --session), not new sessions.
+   */
+  if (state.messages.length > 10 && state.model) {
+    try {
+      const summary = await generateSessionSummary(state.model.model, state.messages);
+      if (summary) {
+        state.system = `${state.system}\n\n<session-summary>\nPrior work summary:\n${summary}\n</session-summary>`;
+      }
+    } catch {
+      // Summary generation is best-effort; continue without it.
+    }
+  }
+
+  // Restore reasoning trace from the previous session so the TUI sidebar and
+  // continued turns can show the full trace history.
+  state.reasoningTrace = await state.store?.loadReasoningTrace() ?? [];
+
   return state.messages.length > 0;
+};
+
+/**
+ * Estimated token count for a string (4 chars ≈ 1 token).
+ */
+const estimateTokens = (value: string): number => Math.ceil(value.length / 4);
+
+/**
+ * Threshold (estimated tokens) above which auto-compaction is triggered.
+ */
+export const AUTO_COMPACT_THRESHOLD_TOKENS = 100_000;
+
+/**
+ * Plain-text extraction of a model message for analysis and summarization.
+ */
+const compactMessageText = (msg: ModelMessage): string => {
+  const content = msg.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (part.type === "text") return part.text;
+      if (part.type === "tool-call") return `[tool call: ${part.toolName}]`;
+      if (part.type === "tool-result") {
+        const output = (part as unknown as Record<string, unknown>).output;
+        return typeof output === "string" ? output.slice(0, 300) : String(output ?? "").slice(0, 300);
+      }
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
+};
+
+/**
+ * True when a message carries a tool call or result for the given tool name.
+ */
+const messageHasTool = (msg: ModelMessage, toolName: string): boolean => {
+  const content = msg.content;
+  if (!Array.isArray(content)) return false;
+  return content.some(
+    (part) => (part.type === "tool-call" || part.type === "tool-result") && part.toolName === toolName,
+  );
+};
+
+/**
+ * Patterns that indicate a user is correcting or redirecting the agent.
+ */
+const CORRECTION_PATTERNS = [
+  /\bno[,!\s]/i,
+  /\bwait\b/i,
+  /\bactually\b/i,
+  /\bi meant\b/i,
+  /\bcorrection\b/i,
+  /\bthat.?s? wrong\b/i,
+  /\bstop\b/i,
+  /\bundo\b/i,
+  /\brevert\b/i,
+  /\bnever mind\b/i,
+  /\bscrap that\b/i,
+];
+
+const isUserCorrection = (msg: ModelMessage): boolean => {
+  if (msg.role !== "user") return false;
+  const text = compactMessageText(msg).toLowerCase();
+  return CORRECTION_PATTERNS.some((p) => p.test(text));
+};
+
+/**
+ * A "turn" is a user message plus all following assistant/tool messages
+ * until the next user message. Turns are the unit of preservation/summarization.
+ */
+type CompactTurn = {
+  index: number;
+  messages: ModelMessage[];
+  important: boolean;
+  reason: string;
+};
+
+const groupIntoTurns = (messages: ModelMessage[]): CompactTurn[] => {
+  const turns: CompactTurn[] = [];
+  let current: ModelMessage[] = [];
+  let startIndex = 0;
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!;
+    if (msg.role === "user") {
+      if (current.length > 0) {
+        turns.push({ index: startIndex, messages: current, important: false, reason: "" });
+      }
+      current = [msg];
+      startIndex = i;
+    } else {
+      current.push(msg);
+    }
+  }
+  if (current.length > 0) {
+    turns.push({ index: startIndex, messages: current, important: false, reason: "" });
+  }
+  return turns;
+};
+
+const countTurnTokens = (turn: CompactTurn): number =>
+  turn.messages.reduce((sum, m) => sum + estimateTokens(compactMessageText(m)), 0);
+
+const SMART_SUMMARIZE_INSTRUCTION = `Summarize this turn of a coding-agent transcript in 2-3 sentences.
+Preserve exact file paths, command names, and key decisions. Be terse — facts only, no prose.`;
+
+const summarizeTurn = async (model: LanguageModel, turn: CompactTurn): Promise<string> => {
+  const transcript = turn.messages
+    .map((m) => `<${m.role}>\n${compactMessageText(m).slice(0, 3000)}\n</${m.role}>`)
+    .join("\n");
+  const result = await generateText({
+    model,
+    system: SMART_SUMMARIZE_INSTRUCTION,
+    prompt: transcript,
+    maxOutputTokens: 500,
+  });
+  return result.text.trim();
+};
+
+/**
+ * Generate a 2-3 sentence summary of the last 10 turns of a session,
+ * for injecting into the system prompt when resuming a session.
+ */
+const SESSION_SUMMARY_INSTRUCTION = `Summarize this session's prior work in 2-3 sentences for a model continuing the task.
+Preserve exact file paths, key decisions, and anything still unresolved. Be terse — facts only, no prose.`;
+
+const generateSessionSummary = async (
+  model: LanguageModel,
+  messages: ModelMessage[],
+): Promise<string | null> => {
+  if (messages.length < 4) return null;
+
+  const turns = groupIntoTurns(messages);
+  const recentTurns = turns.slice(-10);
+  if (recentTurns.length === 0) return null;
+
+  const transcript = recentTurns
+    .flatMap((t) => t.messages)
+    .map((m) => `<${m.role}>\n${compactMessageText(m).slice(0, 3000)}\n</${m.role}>`)
+    .join("\n");
+
+  const result = await generateText({
+    model,
+    system: SESSION_SUMMARY_INSTRUCTION,
+    prompt: transcript,
+    maxOutputTokens: 500,
+  });
+
+  return result.text.trim() || null;
+};
+
+/**
+ * Smart compaction: preserve turns with task_ledger activity, remember tool calls,
+ * or user corrections; summarize everything else using the model.
+ *
+ * When `preview` is true, returns a description without modifying `messages`.
+ * When `smart` is false, falls back to truncation (no model summarization).
+ */
+export const smartCompactSession = async (opts: {
+  messages: ModelMessage[];
+  model: LanguageModel;
+  system: string;
+  preview?: boolean;
+  smart?: boolean;
+}): Promise<{
+  messages: ModelMessage[];
+  droppedMessages: number;
+  preservedMessages: number;
+  summaryChars: number;
+  preview: string;
+} | null> => {
+  const { messages, model, system, preview = false, smart = true } = opts;
+
+  if (messages.length < 4) return null;
+
+  const turns = groupIntoTurns(messages);
+
+  // Mark important turns: task_ledger activity, remember calls, or user corrections.
+  for (const turn of turns) {
+    const hasTaskLedger = turn.messages.some((m) => messageHasTool(m, "task_ledger"));
+    const hasRemember = turn.messages.some((m) => messageHasTool(m, "remember"));
+    const hasCorrection = turn.messages.some(isUserCorrection);
+
+    if (hasTaskLedger) {
+      turn.important = true;
+      turn.reason = "task_ledger activity";
+    } else if (hasRemember) {
+      turn.important = true;
+      turn.reason = "remember tool call";
+    } else if (hasCorrection) {
+      turn.important = true;
+      turn.reason = "user correction";
+    }
+  }
+
+  const importantTurns = turns.filter((t) => t.important);
+  const unimportantTurns = turns.filter((t) => !t.important);
+
+  if (unimportantTurns.length === 0) return null;
+
+  // Summarize unimportant turns.
+  const summaries: string[] = [];
+  if (smart) {
+    for (const turn of unimportantTurns) {
+      try {
+        const summary = await summarizeTurn(model, turn);
+        summaries.push(`[Turn ${turn.index}] ${summary}`);
+      } catch {
+        summaries.push(`[Turn ${turn.index}] (summarization failed)`);
+      }
+    }
+  } else {
+    for (const turn of unimportantTurns) {
+      summaries.push(
+        `[Turn ${turn.index}] ${turn.messages.map((m) => `[${m.role}] ${compactMessageText(m).slice(0, 160)}`).join(" | ")}`,
+      );
+    }
+  }
+
+  const summaryText = summaries.join("\n");
+  const summaryChars = summaryText.length;
+
+  const preservedCount = importantTurns.reduce((sum, t) => sum + t.messages.length, 0);
+  const summarizedCount = unimportantTurns.reduce((sum, t) => sum + t.messages.length, 0);
+
+  const previewLines = [
+    "Smart compaction preview:",
+    `  Total messages: ${messages.length}`,
+    `  Preserved (important): ${preservedCount} messages across ${importantTurns.length} turns`,
+    `  Summarized: ${summarizedCount} messages across ${unimportantTurns.length} turns`,
+    `  Summary length: ~${summaryChars} chars`,
+    "",
+    "Important turns preserved:",
+    ...importantTurns.map((t) => `  - Turn ${t.index}: ${t.reason} (${t.messages.length} messages)`),
+    "",
+    "Summary of unimportant turns:",
+    summaryText.slice(0, 2000),
+  ];
+
+  if (preview) {
+    return {
+      messages,
+      droppedMessages: 0,
+      preservedMessages: preservedCount,
+      summaryChars,
+      preview: previewLines.join("\n"),
+    };
+  }
+
+  // Build compacted transcript: task + summary + important turns + recent tail.
+  const tailStart = Math.max(0, messages.length - 6);
+  const tailIndices = new Set<number>();
+  for (let i = tailStart; i < messages.length; i++) tailIndices.add(i);
+
+  const compacted: ModelMessage[] = [];
+  compacted.push(messages[0]!); // Keep first user message (original task).
+
+  compacted.push({
+    role: "user",
+    content:
+      `<compacted-history>\nThe transcript was smart-compacted.\n\n` +
+      `Summary of earlier unimportant turns:\n\n${summaryText}\n\n` +
+      `Preserved important turns (kept verbatim):\n` +
+      importantTurns.map((t) => `Turn ${t.index}: ${t.reason}`).join("\n") +
+      `\n</compacted-history>`,
+  });
+
+  // Add important turns verbatim (skip any already in the recent tail).
+  for (const turn of importantTurns) {
+    for (const m of turn.messages) {
+      const idx = messages.indexOf(m);
+      if (idx === -1 || tailIndices.has(idx)) continue;
+      compacted.push(m);
+    }
+  }
+
+  // Add recent tail verbatim.
+  for (let i = tailStart; i < messages.length; i++) {
+    compacted.push(messages[i]!);
+  }
+
+  return {
+    messages: compacted,
+    droppedMessages: messages.length - compacted.length,
+    preservedMessages: preservedCount,
+    summaryChars,
+    preview: previewLines.join("\n"),
+  };
 };

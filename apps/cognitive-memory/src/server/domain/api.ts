@@ -65,6 +65,10 @@ export const TurnBody = Schema.Struct({
   userMessage: Schema.String.pipe(Schema.check(Schema.isMaxLength(TURN_FIELD_LIMIT))),
   assistantResponse: Schema.String.pipe(Schema.check(Schema.isMaxLength(TURN_FIELD_LIMIT))),
   sessionId: Schema.optional(Schema.String),
+  /** Project this turn belongs to, so learned memories are attributed correctly. */
+  projectId: Schema.optional(Schema.String),
+  /** Agent processing this turn, so learned memories are attributed correctly. */
+  agentId: Schema.optional(Schema.String),
   /** Scope the turn learning to one library. Null means the organisation-wide library. */
   libraryId: Schema.optional(Schema.String)
 })

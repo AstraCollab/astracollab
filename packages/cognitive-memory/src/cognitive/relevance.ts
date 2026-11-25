@@ -12,7 +12,15 @@
  *   a separate step decides what to do with what came back.
  * - Losing a fact is permanent; an extra duplicate costs one row. Every
  *   threshold below leans that way.
+ *
+ * Hybrid scoring (lexical + semantic):
+ * - Lexical overlap (overlapScore) is precise for exact matches and identifiers
+ * - Semantic embeddings catch paraphrases and conceptual similarity
+ * - Default blend: 0.7 lexical + 0.3 semantic, tunable per use case
  */
+
+import type { EmbeddingProvider } from "./embeddings.js";
+import { cosineSimilarity } from "./embeddings.js";
 
 const STOP_WORDS = new Set([
   "the", "and", "for", "this", "that", "with", "from", "you", "are", "was", "has", "have",
@@ -197,3 +205,91 @@ export const gistOf = (item: { readonly content: string; readonly gist?: string 
   const trimmed = first.trim()
   return trimmed.length > 90 ? `${trimmed.slice(0, 90)}…` : trimmed
 }
+
+/**
+ * Hybrid relevance scoring combining lexical overlap and semantic similarity.
+ *
+ * Lexical overlap is precise for exact matches, identifiers, and key terms.
+ * Semantic embeddings catch paraphrases, synonyms, and conceptual similarity.
+ *
+ * @param queryTokens - Lexical tokens from the query
+ * @param candidateText - Full text of the candidate memory
+ * @param embeddingProvider - Optional embedding provider for semantic scoring
+ * @param candidateEmbedding - Pre-computed embedding for the candidate (if available)
+ * @param lexicalWeight - Weight for lexical score (default 0.7)
+ * @param semanticWeight - Weight for semantic score (default 0.3)
+ * @returns Combined score 0-1, and optionally the semantic score for debugging
+ */
+export interface HybridScoreResult {
+  score: number;
+  lexical: number;
+  semantic: number;
+}
+
+export const hybridScore = async (
+  queryTokens: Set<string>,
+  candidateText: string,
+  embeddingProvider: EmbeddingProvider | null,
+  candidateEmbedding: number[] | null,
+  lexicalWeight = 0.7,
+  semanticWeight = 0.3,
+): Promise<HybridScoreResult> => {
+  // Lexical score (always computed)
+  const candidateTokens = relevanceTokens(candidateText);
+  const lexical = overlapScore(queryTokens, candidateTokens);
+
+  // Semantic score (only if provider and embedding available)
+  let semantic = 0;
+  if (embeddingProvider && candidateEmbedding && candidateEmbedding.length > 0) {
+    try {
+      const queryEmbedding = await embeddingProvider.embed([...queryTokens].join(" "));
+      semantic = cosineSimilarity(queryEmbedding, candidateEmbedding);
+    } catch {
+      // Ignore embedding errors, fall back to lexical only
+    }
+  }
+
+  const score = lexicalWeight * lexical + semanticWeight * semantic;
+  return { score, lexical, semantic };
+};
+
+/**
+ * Batch hybrid scoring for multiple candidates.
+ * More efficient than calling hybridScore in a loop when embeddings are pre-computed.
+ */
+export const hybridScoreBatch = async (
+  queryTokens: Set<string>,
+  candidates: Array<{ text: string; embedding: number[] | null }>,
+  embeddingProvider: EmbeddingProvider | null,
+  lexicalWeight = 0.7,
+  semanticWeight = 0.3,
+): Promise<HybridScoreResult[]> => {
+  // Compute query embedding once if needed
+  let queryEmbedding: number[] | null = null;
+  if (embeddingProvider && candidates.some((c) => c.embedding && c.embedding.length > 0)) {
+    try {
+      queryEmbedding = await embeddingProvider.embed([...queryTokens].join(" "));
+    } catch {
+      // Fall back to lexical only
+    }
+  }
+
+  return Promise.all(
+    candidates.map(async ({ text, embedding }) => {
+      const candidateTokens = relevanceTokens(text);
+      const lexical = overlapScore(queryTokens, candidateTokens);
+
+      let semantic = 0;
+      if (queryEmbedding && embedding && embedding.length > 0) {
+        semantic = cosineSimilarity(queryEmbedding, embedding);
+      }
+
+      const score = lexicalWeight * lexical + semanticWeight * semantic;
+      return { score, lexical, semantic };
+    }),
+  );
+};
+
+/** Default weights for hybrid scoring. */
+export const DEFAULT_LEXICAL_WEIGHT = 0.7;
+export const DEFAULT_SEMANTIC_WEIGHT = 0.3;

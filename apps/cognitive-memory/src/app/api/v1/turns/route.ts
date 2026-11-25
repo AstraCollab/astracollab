@@ -31,7 +31,9 @@ const learn = (request: Request) =>
       libraryId: body.libraryId ?? null,
       userMessage: body.userMessage,
       assistantResponse: body.assistantResponse,
-      ...(body.sessionId === undefined ? {} : { sessionId: body.sessionId })
+      ...(body.sessionId === undefined ? {} : { sessionId: body.sessionId }),
+      ...(body.projectId === undefined ? {} : { projectId: body.projectId }),
+      ...(body.agentId === undefined ? {} : { agentId: body.agentId })
     })
 
     yield* account(caller, "POST /v1/turns")

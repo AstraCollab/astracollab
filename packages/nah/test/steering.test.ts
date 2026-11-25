@@ -82,7 +82,7 @@ describe("runTurn steering", () => {
     const store = createJsonlSessionStore(nodePath.join(dir, "s.jsonl"));
     const state = makeState(model, store);
 
-    const turn = runTurn(state, "add a docs section");
+    const turn = await runTurn(state, "add a docs section");
 
     // The user types while step 1 is still streaming.
     expect(turn.steer("actually register it in the nav too")).toBe(true);
@@ -125,7 +125,7 @@ describe("runTurn steering", () => {
     });
     const state = makeState(model, null);
 
-    const turn = runTurn(state, "do the thing");
+    const turn = await runTurn(state, "do the thing");
     turn.followUp("and update the changelog");
 
     const consumer = (async () => {

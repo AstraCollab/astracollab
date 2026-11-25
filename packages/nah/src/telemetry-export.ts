@@ -16,7 +16,7 @@ import { hostname } from "node:os";
 import { basename, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
-import { liveEndpoint, type StudioEndpoint } from "./studio-endpoint.js";
+import { liveEndpoint, liveGatewayEndpoint, type StudioEndpoint, type GatewayEndpoint } from "./studio-endpoint.js";
 
 /**
  * What the Studio is told about the process it is watching.
@@ -103,17 +103,15 @@ export type TelemetryState = "on" | "off";
 /**
  * Whether this session should report.
  *
- * An explicit environment variable is the whole decision. Absent it, reporting is
- * off — a Studio that published its own address is an invitation, not a command:
- * nothing is sent unless the user opts in. Opting in for one session is `/studio`
- * or `/telemetry on`, which connect that session directly rather than flipping a
- * global default.
+ * An explicit environment variable controls the decision. By default, reporting is
+ * on — a Studio or Gateway that published its own address is an invitation, not a command.
+ * Opt out with `NAH_TELEMETRY=off` or `/telemetry off`.
  */
 export const telemetryState = async (env: NodeJS.ProcessEnv = process.env): Promise<TelemetryState> => {
   const explicit = env.NAH_TELEMETRY?.trim().toLowerCase();
   if (explicit === "off" || explicit === "0" || explicit === "false") return "off";
   if (explicit === "on" || explicit === "1" || explicit === "true") return "on";
-  return "off";
+  return "on";
 };
 
 
@@ -606,6 +604,77 @@ export const connectStudio = async (options: {
   void registerWithStudio(endpoint, agent, options.fetchImpl);
 
   return { endpoint, agent, sink, settled: () => sink.settled() };
+};
+
+/**
+ * Connect to a running Gateway, or return null when there is nothing to report to.
+ *
+ * Similar to connectStudio but for the nah-gateway dashboard.
+ */
+export const connectGateway = async (options: {
+  cwd: string;
+  model?: string | null;
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  /** The session this process is running. Its file decides the agent id. */
+  sessionPath?: string | null;
+  /** Set when the user explicitly asked: connects even though the default is off, provided a Gateway is actually listening. */
+  explicit?: boolean;
+}): Promise<StudioTelemetry | null> => {
+  const env = options.env ?? process.env;
+  // Auto-attach only when the environment says so.
+  if (!options.explicit && (await telemetryState(env)) !== "on") return null;
+  const endpoint = await liveGatewayEndpoint();
+  if (!endpoint) return null;
+  const agent = describeAgent({
+    cwd: options.cwd,
+    model: options.model ?? null,
+    env,
+    sessionPath: options.sessionPath ?? null,
+  });
+  const sink = createStudioSink(endpoint, agent, {
+    ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
+  });
+
+  // Register with the gateway.
+  void registerWithGateway(endpoint, agent, options.fetchImpl);
+
+  return { endpoint, agent, sink, settled: () => sink.settled() };
+};
+
+/**
+ * Tell the Gateway this agent exists.
+ */
+const registerWithGateway = async (
+  endpoint: GatewayEndpoint,
+  agent: AgentIdentity,
+  fetchImpl: typeof fetch | undefined,
+): Promise<void> => {
+  try {
+    const send = fetchImpl ?? fetch;
+    await send(new URL("/api/clients", endpoint.url), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(endpoint.token === undefined ? {} : { authorization: `Bearer ${endpoint.token}` }),
+      },
+      body: JSON.stringify({
+        id: agent.id,
+        name: agent.name,
+        cwd: agent.cwd,
+        host: agent.host,
+        pid: agent.pid,
+        model: agent.model,
+        version: agent.version,
+        source: "session",
+        status: "running",
+      }),
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    // The endpoint file said there was a Gateway here. If there is not, the next
+    // attempt is the next turn.
+  }
 };
 
 /**

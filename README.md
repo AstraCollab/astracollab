@@ -117,6 +117,29 @@ export const { GET, POST } = createNahHandler({
 
 See the [SDK guide](packages/not-another-harness/README.md) for steering, budgets, compaction, and the memory layer, the [CLI guide](packages/nah/README.md) for providers, permissions, sessions, and the TUI, and the [Web runtime guide](packages/nah-js/README.md) for putting the agent inside an application.
 
+## Cloud Runtime
+
+NAH can run its agent loop in a remote sandbox while keeping the TUI local. The `nah` command becomes a thin client that streams `HarnessEvent` over a transport-agnostic protocol; the compute (model calls, tool execution, git, shell) runs inside a persistent Linux VM.
+
+- **Architecture**: The `nah` daemon runs as a systemd service inside the VM, exposed via a private HTTPS endpoint. The local TUI connects over HTTPS and speaks the same `HarnessEvent` stream it uses locally.
+- **Transports**: Two implementations — `WsTransport` (WebSocket, for self-hosted/Durable Objects) and `PollTransport` (HTTP long-poll, for the sandbox provider's event cursor log). The protocol package `packages/nah-runtime/` is transport-agnostic.
+- **Key properties**: No model keys in the VM (short-lived relay tokens), stop/resume/fork via provider snapshots (cheaper than tar-to-R2), path-jail enforced server-side on every file op.
+- **Tier C (recommended)**: Full local-dev fidelity — agent loop, git, pnpm, tsc, bash all run next to the filesystem. Durable Objects are demoted to an optional control-plane transport for billing/identity.
+
+See [`docs/hosted-runtime-on-boat.md`](docs/hosted-runtime-on-boat.md) for the full architecture, wire protocol, and phased rollout plan.
+
+## MCP (Model Context Protocol) — *Planned*
+
+NAH will expose its tool environment and agent capabilities via MCP so external clients (Claude Desktop, Continue, custom agents) can invoke NAH's coding tools without running the full TUI.
+
+- **Server (planned)**: `nah mcp` will start an stdio/SSE MCP server that wraps `createCodingTools` and the sandbox filesystem.
+- **Tools exposed**: `read`, `write`, `edit`, `list`, `glob`, `grep`, `bash`, `web_fetch`, `web_search` — the same capped tools the CLI uses.
+- **Sandbox**: Works with any `SandboxRuntime` via the framework-neutral `@astracollab/agent-sandbox` core.
+- **Authentication**: Will use the same credential store as the CLI (`/provider`, `/model`), so MCP clients inherit the user's configured models and permissions.
+- **Use case**: Embed NAH's coding ability in editors or other agents that speak MCP, while the heavy lifting (sandbox, git, snapshots) stays in NAH's infrastructure.
+
+See [`packages/agent-sandbox`](packages/agent-sandbox) for the sandbox SDK and [`docs/hosted-runtime-on-boat.md`](docs/hosted-runtime-on-boat.md#21-nah-runtime-protocol-package-new) for the protocol design that MCP will share.
+
 ## Development
 
 ```sh

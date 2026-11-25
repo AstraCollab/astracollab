@@ -64,11 +64,83 @@ export const detectMemoryTriggers = async (
   return forced;
 };
 
+/**
+ * Detect missed triggers: memories that reference files/paths the assistant
+ * operated on this turn but were not triggered by the user's message.
+ * 
+ * This catches cases where the agent uses a tool on a file that has a memory,
+ * but the user's message didn't mention the identifier that would trigger it.
+ */
+export const detectMissedTriggers = async (
+  memory: SessionMemory | undefined,
+  recentFilePaths: string[],
+  recentToolCalls: Array<{ name: string; input?: Record<string, unknown> }>,
+  injectedIds: Set<string>,
+): Promise<Array<{ id: string; gist: string; reason: string; toolUsed?: string }>> => {
+  if (!memory || recentFilePaths.length === 0) return [];
+
+  // Build a set of all file paths and identifiers from tool calls
+  const toolIdentifiers = new Set<string>();
+  for (const call of recentToolCalls) {
+    if (call.input && typeof call.input === "object") {
+      for (const key of ["path", "file_path", "filePath"]) {
+        const val = call.input[key];
+        if (typeof val === "string") toolIdentifiers.add(val.toLowerCase());
+      }
+    }
+  }
+  for (const path of recentFilePaths) {
+    toolIdentifiers.add(path.toLowerCase());
+  }
+
+  // Search memories that might relate to these identifiers
+  const query = Array.from(toolIdentifiers).join(" ");
+  if (!query) return [];
+
+  const results = await memory.search(query, 20);
+  const missed: Array<{ id: string; gist: string; reason: string; toolUsed?: string }> = [];
+
+  for (const { item } of results) {
+    if (injectedIds.has(item.id)) continue; // Already injected
+    
+    const contentLower = item.content.toLowerCase();
+    const matchedIdentifiers = Array.from(toolIdentifiers).filter(id => contentLower.includes(id));
+    
+    if (matchedIdentifiers.length > 0) {
+      // Find which tool triggered this
+      let toolUsed: string | undefined;
+      for (const call of recentToolCalls) {
+        if (call.input && typeof call.input === "object") {
+          for (const key of ["path", "file_path", "filePath"]) {
+            const val = call.input[key];
+            if (typeof val === "string" && contentLower.includes(val.toLowerCase())) {
+              toolUsed = call.name;
+              break;
+            }
+          }
+        }
+        if (toolUsed) break;
+      }
+      
+      missed.push({
+        id: item.id,
+        gist: item.gist || item.content.slice(0, 80),
+        reason: `memory mentions ${matchedIdentifiers.join(", ")} which was accessed via ${toolUsed || "tool"}`,
+        toolUsed,
+      });
+    }
+  }
+
+  return missed;
+};
+
 export type InjectionLogEntry = {
   turn: number;
   totalTokens: number;
   truncated: boolean;
   items: Array<{ id: string; reason: string; tier: string; gist: string; hasBody: boolean; tokens: number }>;
+  /** Memories that should have been injected but weren't triggered. */
+  missedTriggers?: Array<{ id: string; gist: string; reason: string; toolUsed?: string }>;
 };
 
 const MAX_LOGGED_TURNS = 20;
@@ -95,6 +167,14 @@ export class MemoryInjectionLog {
       })),
     });
     if (this.turns.length > MAX_LOGGED_TURNS) this.turns.shift();
+  }
+
+  /** Record missed triggers for the current turn. */
+  recordMissedTriggers(missed: Array<{ id: string; gist: string; reason: string; toolUsed?: string }>): void {
+    const currentTurn = this.turns[this.turns.length - 1];
+    if (currentTurn) {
+      currentTurn.missedTriggers = missed;
+    }
   }
 
   get entries(): readonly InjectionLogEntry[] {

@@ -32,6 +32,7 @@ import {
   resolveCogmemKey,
   saveCogmemConfig,
 } from "./cogmem-config.js";
+import type { CognitiveMemoryTier } from "cogmemory";
 import type { SessionState } from "./session.js";
 
 /** Statements per request when importing. Large enough to be quick, small enough to retry. */
@@ -113,6 +114,7 @@ const buildLocal = async (deps: CogmemDeps): Promise<SessionMemory> => {
     location: prepared.path,
     restored: prepared.restored,
     flush: prepared.flush,
+    cwd: deps.state.cwd,
     ...(prepared.importedFrom === undefined ? {} : { importedFrom: prepared.importedFrom }),
   });
 };
@@ -275,7 +277,11 @@ const importLocal = async (deps: CogmemDeps): Promise<void> => {
     return;
   }
 
-  const items = held.map((item) => ({ content: item.content, domains: item.metadata.domains, tier: item.tier, projectId: "default", agentId: "default" }));
+  const projectId = `proj-${hashString(deps.state.cwd).slice(0, 12)}`;
+  const agentId = `agent-${hashString(deps.state.cwd).slice(0, 8)}`;
+  const items = held
+    .filter((item): item is typeof item & { tier: Exclude<CognitiveMemoryTier, "episodic"> } => item.tier !== "episodic")
+    .map((item) => ({ content: item.content, domains: item.metadata.domains, tier: item.tier, projectId, agentId }));
   let stored = 0;
   let merged = 0;
   const rejected: string[] = [];

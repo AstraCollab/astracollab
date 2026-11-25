@@ -162,10 +162,12 @@ describe("end to end, through the real model call", () => {
     });
 
     state.taskLedger = ledger("first goal");
-    await runTurn(state, "do the first thing").done;
+    const turn1 = await runTurn(state, "do the first thing");
+    await turn1.done;
 
     state.taskLedger = ledger("a completely different goal");
-    await runTurn(state, "do the second thing").done;
+    const turn2 = await runTurn(state, "do the second thing");
+    await turn2.done;
 
     expect(systems).toHaveLength(2);
     // Identical is the point: any difference here invalidates the cached prefix

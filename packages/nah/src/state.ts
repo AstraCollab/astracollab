@@ -23,7 +23,7 @@ import { createDelegationTools, createSessionOrchestrator } from "./delegation.j
 import { createWorkflowTools } from "./workflow-tools.js";
 import { loadWorkspaceWorkflows } from "./workspace-workflows.js";
 import { createNahWorkflows } from "./workflows.js";
-import { connectStudio } from "./telemetry-export.js";
+import { connectStudio, connectGateway } from "./telemetry-export.js";
 import { describeWorkspaceBoundary, resolveWorkspaceRoot } from "./workspace.js";
 
 export const makeState = async (opts: {
@@ -152,14 +152,23 @@ Session naming: At the start of a session, call the name_session tool once with 
     cognitiveMemory: selection.memory,
     ...(selection.note === undefined ? {} : { memoryNote: selection.note }),
     memoryInjectionLog: new MemoryInjectionLog(),
-    studio:
+    recentToolCalls: [],
+    reasoningTrace: [],
+    proceduralSuggestions: [],
+studio:
       opts.telemetry === false
         ? null
         : await connectStudio({
             cwd: opts.cwd,
             model: model?.spec ?? null,
-            // The session's own file decides the id, so a session that is
-            // resumed lands on the row the session it resumes already has.
+            sessionPath: opts.sessionPath ?? null,
+          }),
+    gateway:
+      opts.telemetry === false
+        ? null
+        : await connectGateway({
+            cwd: opts.cwd,
+            model: model?.spec ?? null,
             sessionPath: opts.sessionPath ?? null,
           }),
   };

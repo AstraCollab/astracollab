@@ -50,6 +50,7 @@ export const selectMemory = async (options: {
         location: prepared.path,
         restored: prepared.restored,
         flush: prepared.flush,
+        cwd: options.cwd,
         ...(prepared.importedFrom === undefined ? {} : { importedFrom: prepared.importedFrom }),
       }),
       ...(note === undefined ? {} : { note }),

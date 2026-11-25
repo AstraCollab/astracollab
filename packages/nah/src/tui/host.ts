@@ -171,6 +171,7 @@ export const startTuiHost = async (options: TuiHostOptions): Promise<void> => {
       undoDepth: state.undoHistory.length,
       planSteps: state.taskLedger?.steps?.length ?? null,
       studioConnected: state.studio !== null,
+      reasoningTrace: state.reasoningTrace,
     };
   };
   const sidebar = new ContextSidebar(sidebarData, () => terminal.rows);
@@ -377,7 +378,7 @@ const clearStopPending = () => {
       // hosted backend has to answer before the request exists. The pause is
       // invisible because the status line is already showing the turn starting.
       const injection = await resolveInjection(state, prompt);
-      const turn = runTurn(state, prompt, { signal: run.abort.signal }, injection);
+      const turn = await runTurn(state, prompt, { signal: run.abort.signal }, injection);
       run.turn = { steer: (text) => turn.steer(text) };
       refreshPrompt();
 

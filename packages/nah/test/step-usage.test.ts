@@ -73,7 +73,7 @@ describe("per-step usage is persisted", () => {
     calls = 0;
     const store = createJsonlSessionStore(nodePath.join(dir, "s.jsonl"));
     const live = state(store);
-    const turn = runTurn(live, "list the files");
+    const turn = await runTurn(live, "list the files");
     for await (const _ of turn.events) {
       // Drain so every step runs.
     }
@@ -96,7 +96,7 @@ describe("per-step usage is persisted", () => {
   it("writes nothing when the session has no store", async () => {
     calls = 0;
     const live = state(null);
-    const turn = runTurn(live, "just answer");
+    const turn = await runTurn(live, "just answer");
     for await (const _ of turn.events) {
       // Drain.
     }

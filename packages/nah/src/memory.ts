@@ -13,7 +13,8 @@
  */
 import * as nodePath from "node:path";
 import { generateText, type LanguageModel } from "ai";
-import { CognitiveMemory, extractDeterministic } from "not-another-harness";
+import { CognitiveMemory, extractDeterministic, type EmbeddingProvider } from "not-another-harness";
+import { distinctiveTokens, COLLAPSE_THRESHOLD } from "cogmemory";
 import type { MemoryReconciliation } from "not-another-harness";
 
 import { MemoryStore, legacyMemoryJsonPath, memoryDbPath } from "./memory-store.js";
@@ -340,6 +341,12 @@ export type MemoryOptions = {
   cwd: string;
   /** Set false to skip loading and saving (e.g. --no-session). */
   persist?: boolean;
+  /** Optional embedding provider for semantic recall. */
+  embeddingProvider?: EmbeddingProvider | null;
+  /** Weight for lexical score in hybrid search (default: 0.7) */
+  lexicalWeight?: number;
+  /** Weight for semantic score in hybrid search (default: 0.3) */
+  semanticWeight?: number;
 };
 
 export type PreparedMemory = {
@@ -376,6 +383,37 @@ export const prepareMemory = async (options: MemoryOptions): Promise<PreparedMem
   const store = persist ? new MemoryStore({ path }) : null;
 
   const debug = process.env.NAH_MEMORY_DEBUG === "1";
+
+  // Deduplicate memories using distinctiveTokens overlap (matching COLLAPSE_THRESHOLD)
+  const deduplicateMemories = (
+    memories: Array<{ content: string; domains?: string[] }>
+  ): Array<{ content: string; domains?: string[] }> => {
+    const seen: Array<{ content: string; domains?: string[] }> = [];
+    for (const mem of memories) {
+      const tokens = distinctiveTokens(mem.content);
+      if (tokens.size === 0) {
+        seen.push(mem);
+        continue;
+      }
+      let isDuplicate = false;
+      for (const existing of seen) {
+        const existingTokens = distinctiveTokens(existing.content);
+        if (existingTokens.size === 0) continue;
+        let shared = 0;
+        for (const token of tokens) {
+          if (existingTokens.has(token)) shared++;
+        }
+        const score = shared / Math.min(tokens.size, existingTokens.size);
+        if (score >= COLLAPSE_THRESHOLD) {
+          isDuplicate = true;
+          break;
+        }
+      }
+      if (!isDuplicate) seen.push(mem);
+    }
+    return seen;
+  };
+
   const extract = options.extractor
     ? async (turn: { userMessage: string; assistantResponse: string }) => {
         // A question is a lookup, not a lesson. Extracting from recall turns
@@ -403,7 +441,7 @@ export const prepareMemory = async (options: MemoryOptions): Promise<PreparedMem
             );
             for (const m of result.memories) console.log(`             - ${m.content.slice(0, 80)}`);
           }
-          return { memories: [...rules, ...result.memories], tensions: result.tensions };
+          return { memories: deduplicateMemories([...rules, ...result.memories]), tensions: result.tensions };
         } catch (error) {
           if (debug) console.log(`  [memory] model extract THREW: ${String(error).slice(0, 160)}`);
           return { memories: rules };
@@ -414,11 +452,16 @@ export const prepareMemory = async (options: MemoryOptions): Promise<PreparedMem
   const memory = new CognitiveMemory({
     projectId: "default",
     agentId: "default",
+    maxL1Tokens: Number(process.env.NAH_MAX_L1_TOKENS) || 8000,
+    maxTotalTokens: Number(process.env.NAH_MAX_TOTAL_TOKENS) || 2000,
     ...(extract ? { extract } : {}),
     // Forwarded, not merely accepted. The engine only ever calls `reconcile`,
     // and a `reconciler` that is built and then dropped leaves deduplication
     // silently inert: restatements accumulate while everything looks healthy.
     ...(options.reconciler ? { reconcile: options.reconciler } : {}),
+    ...(options.embeddingProvider ? { embeddingProvider: options.embeddingProvider } : {}),
+    ...(options.lexicalWeight !== undefined ? { lexicalWeight: options.lexicalWeight } : {}),
+    ...(options.semanticWeight !== undefined ? { semanticWeight: options.semanticWeight } : {}),
     ...(persist && store
       ? {
           onPersist: async (snapshot) => {

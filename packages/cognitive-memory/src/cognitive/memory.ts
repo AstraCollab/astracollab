@@ -11,6 +11,7 @@ import type {
   MemoryItem,
   MemoryTier,
   ProprioceptiveSelfModel,
+  TrajectoryPrediction,
 } from "./types.js";
 import { runFastGate } from "./fast-gate.js";
 import {
@@ -25,8 +26,13 @@ import {
   overlapScore,
   PROMOTE_THRESHOLD,
   relevanceTokens,
-  similarity
+  similarity,
+  DEFAULT_LEXICAL_WEIGHT,
+  DEFAULT_SEMANTIC_WEIGHT,
 } from "./relevance.js";
+import type { HybridScoreResult } from "./types.js";
+import type { EmbeddingProvider } from "./embeddings.js";
+import { compactL3, shouldAutoCompact, type CompactionOptions, type CompactionResult } from "./compaction.js";
 
 /**
  * CognitiveMemory
@@ -74,6 +80,9 @@ export class CognitiveMemory {
   // L3: Cold Archive (historical, loaded on demand)
   private l3ColdArchive: Map<string, MemoryItem> = new Map();
 
+  // Episodic Memory: Debugging sessions with steps (tried X, failed, tried Y, succeeded)
+  private episodicStore: Map<string, import("./types.js").EpisodicMemory> = new Map();
+
   /** Project this cognitive memory instance operates within. */
   private projectId: string;
   /** Agent identity this cognitive memory instance represents. */
@@ -83,6 +92,8 @@ export class CognitiveMemory {
 
   private maxL0Tokens: number;
   private maxL1Tokens: number;
+  private maxL2Tokens: number;
+  private maxL3Tokens: number;
   /** Ceiling on everything injected into one prompt, index and bodies together. */
   private maxTotalTokens: number;
   private arbiter: ArbiterFn | null = null;
@@ -100,6 +111,17 @@ export class CognitiveMemory {
   }>;
   private onPersist?: (state: CognitiveMemoryStateSnapshot) => Promise<void> | void;
 
+  // Embedding support for semantic recall
+  private embeddingProvider: EmbeddingProvider | null = null;
+  private lexicalWeight: number;
+  private semanticWeight: number;
+
+  // Compaction support
+  private compactionModel: import("ai").LanguageModel | null = null;
+  private compactionMinClusterSize: number;
+  private compactionAutoThreshold: number;
+  private compactionAutoInterval: number;
+
   private stats = {
     totalTurnsProcessed: 0,
     predictionsHit: 0,
@@ -107,19 +129,37 @@ export class CognitiveMemory {
     tensionsDetected: 0,
   };
 
+  // Trajectory prediction context
+  private recentToolCalls: Array<{ name: string; input?: Record<string, unknown> }> = [];
+  private recentFilePaths: string[] = [];
+  private gitUncommittedFiles: string[] = [];
+
   constructor(options?: CognitiveMemoryOptions) {
     this.projectId = options?.projectId ?? '';
     this.agentId = options?.agentId ?? '';
     this.agentType = options?.agentType;
 
     this.maxL0Tokens = options?.maxL0Tokens ?? 2000;
-    this.maxL1Tokens = options?.maxL1Tokens ?? 8000;
     this.maxTotalTokens = options?.maxTotalTokens ?? 2000;
+    // L1 hot cache budget should not exceed what can actually be injected into the prompt.
+    // Default to maxTotalTokens so L1 never grows larger than the injection ceiling.
+    this.maxL1Tokens = options?.maxL1Tokens ?? this.maxTotalTokens;
+    this.maxL2Tokens = options?.maxL2Tokens ?? 20000;
+    this.maxL3Tokens = options?.maxL3Tokens ?? 50000;
     this.arbiter = options?.arbiter ?? null;
     this.autoExtractMemories = options?.autoExtractMemories ?? true;
     this.extract = options?.extract;
     this.reconcile = options?.reconcile;
     this.onPersist = options?.onPersist;
+    this.embeddingProvider = options?.embeddingProvider ?? null;
+    this.lexicalWeight = options?.lexicalWeight ?? DEFAULT_LEXICAL_WEIGHT;
+    this.semanticWeight = options?.semanticWeight ?? DEFAULT_SEMANTIC_WEIGHT;
+
+    // Compaction options
+    this.compactionModel = options?.compaction?.model ?? null;
+    this.compactionMinClusterSize = options?.compaction?.minClusterSize ?? 20;
+    this.compactionAutoThreshold = options?.compaction?.autoCompactThreshold ?? 500;
+    this.compactionAutoInterval = options?.compaction?.autoCompactInterval ?? 50;
 
     this.selfModel = {
       domains: options?.initialSelfModel?.domains ?? {},
@@ -143,9 +183,15 @@ export class CognitiveMemory {
    * Chroma's context-rot work, injects distractors by construction.
    *
    * @param forceFull memory ids whose body should be included regardless of tier.
+   * @param indexOnly if true, only include index entries (gist) without bodies.
    */
-  planInjection(options: { userMessage?: string; forceFull?: Iterable<string> } = {}): MemoryInjectionReport {
+  planInjection(options: { 
+    userMessage?: string; 
+    forceFull?: Iterable<string>; 
+    indexOnly?: boolean 
+  } = {}): MemoryInjectionReport {
     const force = new Set(options.forceFull ?? []);
+    const indexOnly = options.indexOnly ?? false;
     const sections: string[] = [];
     const entries: MemoryInjectionEntry[] = [];
     let used = 0;
@@ -157,7 +203,8 @@ export class CognitiveMemory {
       withBody: boolean
     ): void => {
       const gist = gistOf(item);
-      const body = withBody ? item.content : undefined;
+      // When indexOnly is true, never include body regardless of withBody
+      const body = indexOnly || !withBody ? undefined : item.content;
       const tags = item.metadata.domains.slice(0, 3);
       const suffix = tags.length > 0 ? ` (${tags.join(", ")})` : "";
       const tokens = estimateTokens(`${gist}${suffix}${body ?? ""}`);
@@ -171,9 +218,20 @@ export class CognitiveMemory {
 
     // Fast gate: catch a contradiction in what the user just said.
     if (options.userMessage) {
-      const gate = runFastGate(options.userMessage);
+      const gate = runFastGate(options.userMessage, this.recentFilePaths);
       if (gate.action === "inject_caution" && gate.cautionNote) {
         sections.push(`### ⚠️ Correction Detected In This Message\n${gate.cautionNote}`);
+      } else if (gate.action === "auto_resolve" && gate.matchedClaim && gate.matchedFile) {
+        // Auto-resolve tensions matching the verified claim
+        const resolved = this.resolveMatchingTensions(gate.matchedClaim, gate.matchedFile);
+        if (resolved > 0) {
+          sections.push(
+            `### ✅ Auto-Resolved Contradiction\n` +
+            `User's correction "${gate.matchedClaim}" verified in ${gate.matchedFile}` +
+            (gate.matchedLine ? `:${gate.matchedLine}` : "") +
+            `. ${resolved} tension(s) resolved.`
+          );
+        }
       }
     }
 
@@ -285,6 +343,7 @@ export class CognitiveMemory {
       ...this.l3ColdArchive.values(),
     ];
 
+    // Lexical-only scoring (synchronous for backward compatibility)
     const scored = pool
       .map((item) => ({
         item,
@@ -297,8 +356,6 @@ export class CognitiveMemory {
     const seen: string[] = [];
     const out: Array<{ item: MemoryItem; score: number }> = [];
     for (const entry of scored) {
-      // Identical-on-identity-tokens, not identical-on-words: a paraphrase of one
-      // fact should occupy one slot in a result list.
       if (seen.some((existing) => similarity(existing, entry.item.content) >= COLLAPSE_THRESHOLD)) {
         continue;
       }
@@ -318,8 +375,22 @@ export class CognitiveMemory {
     userMessage: string;
     assistantResponse: string;
     detectedDomains?: string[];
+    recentToolCalls?: Array<{ name: string; input?: Record<string, unknown> }>;
+    recentFilePaths?: string[];
+    gitUncommittedFiles?: string[];
   }): Promise<void> {
     this.stats.totalTurnsProcessed += 1;
+
+    // Update trajectory prediction context
+    if (params.recentToolCalls) {
+      this.recentToolCalls = params.recentToolCalls.slice(-10); // Keep last 10
+    }
+    if (params.recentFilePaths) {
+      this.recentFilePaths = params.recentFilePaths.slice(-20); // Keep last 20
+    }
+    if (params.gitUncommittedFiles) {
+      this.gitUncommittedFiles = params.gitUncommittedFiles;
+    }
 
     // 1. Update active domains
     if (params.detectedDomains && params.detectedDomains.length > 0) {
@@ -355,6 +426,9 @@ export class CognitiveMemory {
           projectId: this.projectId,
           agentId: this.agentId,
           agentType: this.agentType,
+          recentToolCalls: this.recentToolCalls,
+          recentFilePaths: this.recentFilePaths,
+          gitUncommittedFiles: this.gitUncommittedFiles,
         })
       : this.runHeuristicArbiter(params, candidates);
 
@@ -373,17 +447,80 @@ export class CognitiveMemory {
         } catch {
           // A failed extraction must not break the turn; the regex fallback below
           // still gets a chance.
-          this.autoExtractTurnMemory(params.userMessage, params.assistantResponse);
+          await this.autoExtractTurnMemory(params.userMessage, params.assistantResponse);
         }
       } else if (params.assistantResponse.length > 50) {
-        this.autoExtractTurnMemory(params.userMessage, params.assistantResponse);
+        await this.autoExtractTurnMemory(params.userMessage, params.assistantResponse);
       }
     }
 
     // 6. Enforce the L0/L1 budgets so the "cache" cannot grow without bound.
     this.enforceBudgets();
 
-    // 7. Trigger persistence callback if registered
+    // 7. Auto-compact L3 if needed
+    if (this.compactionModel && shouldAutoCompact(this.l3ColdArchive.size, this.stats.totalTurnsProcessed, {
+      model: this.compactionModel,
+      minClusterSize: this.compactionMinClusterSize,
+      autoCompactThreshold: this.compactionAutoThreshold,
+      autoCompactInterval: this.compactionAutoInterval,
+    })) {
+      try {
+        const result = await compactL3(Array.from(this.l3ColdArchive.values()), {
+          model: this.compactionModel,
+          minClusterSize: this.compactionMinClusterSize,
+          autoCompactThreshold: this.compactionAutoThreshold,
+          autoCompactInterval: this.compactionAutoInterval,
+        });
+
+        // Apply compaction results: archive old memories, add summaries to L2
+        for (const cluster of result.clusters) {
+          // Remove archived memories from L3
+          for (const id of cluster.memoryIds) {
+            this.l3ColdArchive.delete(id);
+          }
+
+          // Add convention summary to L2
+          if (cluster.convention && cluster.summary) {
+            const now = Date.now();
+            const id = `conv-${now}-${Math.random().toString(36).slice(2, 7)}`;
+            this.l2WarmStore.set(id, {
+              id,
+              content: `Project convention (${cluster.domain}): ${cluster.summary}`,
+              bookmark: `Convention: ${cluster.summary.slice(0, 80)}`,
+              tier: "L2",
+              metadata: {
+                domains: [cluster.domain, "convention"],
+                createdAt: now,
+                lastAccessedAt: now,
+                accessCount: 0,
+                projectId: this.projectId,
+                agentId: this.agentId,
+                agentType: this.agentType,
+                isGuardrail: true,
+              },
+              projectId: this.projectId,
+              agentId: this.agentId,
+              agentType: this.agentType,
+            });
+          }
+        }
+
+        if (process.env.NAH_MEMORY_DEBUG) {
+          console.log(`  [compaction] summarized=${result.summarized} conventions=${result.conventionsCreated} L3 size=${this.l3ColdArchive.size}`);
+        }
+      } catch (error) {
+        if (process.env.NAH_MEMORY_DEBUG) {
+          console.log(`  [compaction] failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+
+    // Auto-compact L3 when it grows beyond 500 items, every 50 turns
+    if (this.l3ColdArchive.size > 500 && this.stats.totalTurnsProcessed % 50 === 0) {
+      await this.compactL3();
+    }
+
+    // 8. Trigger persistence callback if registered
     if (this.onPersist) {
       try {
         await this.onPersist(this.getSnapshot());
@@ -465,7 +602,7 @@ export class CognitiveMemory {
       // relevant by definition: waiting for the arbiter to promote it added a
       // one-turn lag, which meant a freshly-taught fact was still missing from
       // the very next prompt.
-      this.addMemory(
+      await this.addMemory(
         {
           id,
           content: stored,
@@ -642,10 +779,10 @@ export class CognitiveMemory {
    *
    * `maxL0Tokens`/`maxL1Tokens` were stored but never read, so L1 grew for the
    * lifetime of the process. Evict least-recently-accessed first, and demote to
-   * L2 rather than dropping, so nothing is lost.
+   * L2 rather than dropping, so nothing is lost. L2 demotes to L3; L3 drops.
    */
   private enforceBudgets(): void {
-    const trim = (map: Map<string, MemoryItem>, budget: number): void => {
+    const trim = (map: Map<string, MemoryItem>, budget: number, demoteTo?: Map<string, MemoryItem>): void => {
       if (budget <= 0) return;
       let total = 0;
       for (const item of map.values()) total += item.content.length / 4;
@@ -658,10 +795,88 @@ export class CognitiveMemory {
         map.delete(item.id);
         total -= item.content.length / 4;
         // Demote rather than discard: it can be promoted again later.
-        this.l2WarmStore.set(item.id, { ...item, tier: "L2" });
+        if (demoteTo) {
+          demoteTo.set(item.id, { ...item, tier: demoteTo === this.l2WarmStore ? "L2" : "L3" });
+        }
       }
     };
-    trim(this.l1HotCache, this.maxL1Tokens);
+    trim(this.l1HotCache, this.maxL1Tokens, this.l2WarmStore);
+    trim(this.l2WarmStore, this.maxL2Tokens, this.l3ColdArchive);
+    trim(this.l3ColdArchive, this.maxL3Tokens);
+  }
+
+  /**
+   * Manually trigger L3 compaction/summarization.
+   * Clusters L3 memories by domain, summarizes large clusters, and stores conventions in L2.
+   * Requires compaction model to be configured.
+   */
+  async compactL3(): Promise<CompactionResult | null> {
+    if (!this.compactionModel) {
+      if (process.env.NAH_MEMORY_DEBUG) {
+        console.log("  [compaction] skipped: no compaction model configured");
+      }
+      return null;
+    }
+
+    if (this.l3ColdArchive.size === 0) {
+      if (process.env.NAH_MEMORY_DEBUG) {
+        console.log("  [compaction] skipped: L3 is empty");
+      }
+      return { summarized: 0, archived: 0, conventionsCreated: 0, clusters: [] };
+    }
+
+    try {
+      const result = await compactL3(Array.from(this.l3ColdArchive.values()), {
+        model: this.compactionModel,
+        minClusterSize: this.compactionMinClusterSize,
+        autoCompactThreshold: this.compactionAutoThreshold,
+        autoCompactInterval: this.compactionAutoInterval,
+      });
+
+      // Apply compaction results: archive old memories, add summaries to L2
+      for (const cluster of result.clusters) {
+        // Remove archived memories from L3
+        for (const id of cluster.memoryIds) {
+          this.l3ColdArchive.delete(id);
+        }
+
+        // Add convention summary to L2
+        if (cluster.convention && cluster.summary) {
+          const now = Date.now();
+          const id = `conv-${now}-${Math.random().toString(36).slice(2, 7)}`;
+          this.l2WarmStore.set(id, {
+            id,
+            content: `Project convention (${cluster.domain}): ${cluster.summary}`,
+            bookmark: `Convention: ${cluster.summary.slice(0, 80)}`,
+            tier: "L2",
+            metadata: {
+              domains: [cluster.domain, "convention"],
+              createdAt: now,
+              lastAccessedAt: now,
+              accessCount: 0,
+              projectId: this.projectId,
+              agentId: this.agentId,
+              agentType: this.agentType,
+              isGuardrail: true,
+            },
+            projectId: this.projectId,
+            agentId: this.agentId,
+            agentType: this.agentType,
+          });
+        }
+      }
+
+      if (process.env.NAH_MEMORY_DEBUG) {
+        console.log(`  [compaction] summarized=${result.summarized} conventions=${result.conventionsCreated} L3 size=${this.l3ColdArchive.size}`);
+      }
+
+      return result;
+    } catch (error) {
+      if (process.env.NAH_MEMORY_DEBUG) {
+        console.log(`  [compaction] failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      return null;
+    }
   }
 
   /**
@@ -688,9 +903,53 @@ export class CognitiveMemory {
   }
 
   /**
-   * Add a memory directly to L2 warm storage or promote to L1.
+   * Auto-resolve tensions that match a claim verified in a recently accessed file.
+   * Returns the number of tensions resolved.
    */
-  addMemory(item: MemoryItem, targetTier: MemoryTier = "L2"): void {
+  resolveMatchingTensions(claim: string, filePath: string): number {
+    const claimLower = claim.toLowerCase();
+    let resolved = 0;
+
+    for (const [id, tension] of this.activeTensions) {
+      if (tension.status !== "active") continue;
+
+      // Check if either claim matches the verified claim and references the file
+      const claimA = tension.claimA.statement.toLowerCase();
+      const claimB = tension.claimB.statement.toLowerCase();
+
+      const claimAMatches = claimA.includes(claimLower) || claimLower.includes(claimA);
+      const claimBMatches = claimB.includes(claimLower) || claimLower.includes(claimB);
+
+      if ((claimAMatches || claimBMatches) && 
+          (claimA.includes(filePath.toLowerCase()) || claimB.includes(filePath.toLowerCase()))) {
+        // This tension is about the claim and references the file - auto-resolve
+        tension.status = "resolved";
+        tension.resolution = {
+          resolvedAt: Date.now(),
+          resolvedBy: "auto-resolve",
+          pattern: `verified in code at ${filePath}`,
+        };
+        resolved++;
+      }
+    }
+
+    return resolved;
+  }
+
+  /**
+   * Add a memory directly to L2 warm storage or promote to L1.
+   * Generates embedding if embedding provider is configured.
+   */
+  async addMemory(item: MemoryItem, targetTier: MemoryTier = "L2"): Promise<void> {
+    // Generate embedding if provider is available and item doesn't have one
+    if (this.embeddingProvider && (!item.embedding || item.embedding.length === 0)) {
+      try {
+        item.embedding = await this.embeddingProvider.embed(item.content);
+      } catch {
+        // Ignore embedding errors, continue without embedding
+      }
+    }
+
     item.tier = targetTier;
     if (targetTier === "L1") {
       this.l1HotCache.set(item.id, item);
@@ -712,6 +971,84 @@ export class CognitiveMemory {
    */
   removeMemory(id: string): boolean {
     return this.l1HotCache.delete(id) || this.l2WarmStore.delete(id) || this.l3ColdArchive.delete(id);
+  }
+
+  // ========== Episodic Memory Methods ==========
+
+  /**
+   * Record a debugging session (episodic memory).
+   */
+  async addEpisodicMemory(episode: import("./types.js").EpisodicMemory): Promise<void> {
+    this.episodicStore.set(episode.id, episode);
+  }
+
+  /**
+   * Get a specific episodic memory by ID.
+   */
+  getEpisodicMemory(id: string): import("./types.js").EpisodicMemory | undefined {
+    return this.episodicStore.get(id);
+  }
+
+  /**
+   * Search episodic memories by query.
+   * Matches against problem, steps, resolution, and tags.
+   */
+  searchEpisodic(query: string, limit = 10): Array<{ episode: import("./types.js").EpisodicMemory; score: number }> {
+    const q = relevanceTokens(query);
+    if (q.size === 0) return [];
+
+    const scored = Array.from(this.episodicStore.values())
+      .map((episode) => {
+        const haystack = [
+          episode.problem,
+          episode.title,
+          episode.tags.join(" "),
+          episode.steps.map(s => s.action).join(" "),
+          episode.resolution?.summary || "",
+          episode.resolution?.rootCause || "",
+          episode.resolution?.fix || "",
+        ].join(" ").toLowerCase();
+
+        const haystackTokens = relevanceTokens(haystack);
+        let shared = 0;
+        for (const word of q) if (haystackTokens.has(word)) shared += 1;
+        const score = q.size > 0 && haystackTokens.size > 0 ? shared / Math.min(q.size, haystackTokens.size) : 0;
+
+        return { episode, score };
+      })
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+
+    return scored;
+  }
+
+  /**
+   * Get all episodic memories, optionally filtered by tags or resolved status.
+   */
+  getEpisodicMemories(filter?: { tags?: string[]; resolved?: boolean; projectId?: string }): import("./types.js").EpisodicMemory[] {
+    let episodes = Array.from(this.episodicStore.values());
+
+    if (filter?.tags && filter.tags.length > 0) {
+      episodes = episodes.filter(e => filter.tags!.some(tag => e.tags.includes(tag)));
+    }
+    if (filter?.resolved !== undefined) {
+      episodes = episodes.filter(e => e.resolved === filter.resolved);
+    }
+    if (filter?.projectId) {
+      episodes = episodes.filter(e => e.projectId === filter.projectId);
+    }
+
+    // Sort by start time, most recent first
+    return episodes.sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  /**
+   * Find episodes related to a specific problem or error.
+   */
+  findEpisodesByProblem(problem: string, limit = 5): import("./types.js").EpisodicMemory[] {
+    const results = this.searchEpisodic(problem, limit);
+    return results.map(r => r.episode);
   }
 
   /**
@@ -753,8 +1090,24 @@ export class CognitiveMemory {
       l1: Array.from(this.l1HotCache.values()),
       l2: Array.from(this.l2WarmStore.values()),
       l3: Array.from(this.l3ColdArchive.values()),
+      episodic: Array.from(this.episodicStore.values()),
       stats: { ...this.stats },
     };
+  }
+
+  /**
+   * Get full memory bodies for specific IDs.
+   * Used for streaming injection: fetch bodies for triggered memories after index is returned.
+   */
+  getMemoryBodies(ids: string[]): Map<string, string> {
+    const result = new Map<string, string>();
+    for (const id of ids) {
+      const item = this.l1HotCache.get(id) ?? this.l2WarmStore.get(id) ?? this.l3ColdArchive.get(id);
+      if (item) {
+        result.set(id, item.content);
+      }
+    }
+    return result;
   }
 
   loadSnapshot(snapshot: CognitiveMemoryStateSnapshot): void {
@@ -778,6 +1131,14 @@ export class CognitiveMemory {
     this.l3ColdArchive.clear();
     for (const m of snapshot.l3) {
       this.l3ColdArchive.set(m.id, m);
+    }
+
+    // Load episodic memories if present in snapshot
+    this.episodicStore.clear();
+    if (snapshot.episodic) {
+      for (const e of snapshot.episodic) {
+        this.episodicStore.set(e.id, e);
+      }
     }
 
     this.stats = { ...snapshot.stats };
@@ -835,9 +1196,16 @@ export class CognitiveMemory {
 
   /**
    * Fast default heuristic arbiter when an LLM arbiter model is not supplied.
+   * Includes trajectory prediction for anticipatory prefetch.
    */
   private runHeuristicArbiter(
-    params: { userMessage: string; assistantResponse: string },
+    params: {
+      userMessage: string;
+      assistantResponse: string;
+      recentToolCalls?: Array<{ name: string; input?: Record<string, unknown> }>;
+      recentFilePaths?: string[];
+      gitUncommittedFiles?: string[];
+    },
     candidates: Array<{ id: string; bookmark: string; domains: string[] }>
   ): ArbiterEvaluationResult {
     const promotions: ArbiterEvaluationResult["promotions"] = [];
@@ -877,23 +1245,187 @@ export class CognitiveMemory {
       }
     }
 
+    // Trajectory prediction: anticipate next turn's needs
+    const trajectoryPrediction = this.predictTrajectory(params);
+
+    // Prefetch predicted memories into L1
+    const prefetchPromotions = this.prefetchMemories(trajectoryPrediction);
+    promotions.push(...prefetchPromotions);
+
     if (process.env.NAH_MEMORY_DEBUG) {
       console.log(
         `    [arbiter] scored=${JSON.stringify(scored.map((e) => ({ id: e.candidate.id, score: Number(e.score.toFixed(2)) })))} promotions=${promotions.length} demotions=${demotions.length}`,
       );
+      if (trajectoryPrediction.confidence > 0) {
+        console.log(
+          `    [arbiter] trajectory: domains=${trajectoryPrediction.predictedDomains.join(",")} files=${trajectoryPrediction.predictedFiles.join(",")} prefetch=${trajectoryPrediction.prefetchMemoryIds.length} confidence=${trajectoryPrediction.confidence.toFixed(2)}`,
+        );
+      }
     }
 
-    return { promotions, demotions, pins: [], detectedTensions: [] };
+    return { promotions, demotions, pins: [], detectedTensions: [], trajectoryPrediction };
   }
 
-  private autoExtractTurnMemory(userMsg: string, assistantReply: string): void {
+  /**
+   * Predict the next turn's trajectory based on tool calls, file accesses, and git status.
+   */
+  private predictTrajectory(params: {
+    userMessage: string;
+    assistantResponse: string;
+    recentToolCalls?: Array<{ name: string; input?: Record<string, unknown> }>;
+    recentFilePaths?: string[];
+    gitUncommittedFiles?: string[];
+  }): TrajectoryPrediction {
+    const predictedDomains: string[] = [];
+    const predictedFiles: string[] = [];
+    const prefetchMemoryIds: string[] = [];
+
+    // 1. Tool call patterns
+    const toolCalls = params.recentToolCalls ?? [];
+    const hasEdit = toolCalls.some((t) => t.name === "edit" || t.name === "write");
+    const hasRead = toolCalls.some((t) => t.name === "read");
+    const hasBash = toolCalls.some((t) => t.name === "bash");
+    const hasTaskTool = toolCalls.some((t) => t.name === "task_ledger");
+    const hasTest = toolCalls.some((t) => t.name === "bash" && JSON.stringify(t.input).includes("test"));
+    const hasLint = toolCalls.some((t) => t.name === "bash" && JSON.stringify(t.input).includes("lint"));
+    const hasTypecheck = toolCalls.some((t) => t.name === "bash" && JSON.stringify(t.input).includes("typecheck"));
+
+    if (hasEdit) {
+      predictedDomains.push("testing", "validation");
+      // After edit, likely to run tests
+      if (!hasTest) predictedDomains.push("test-run");
+    }
+    if (hasRead) {
+      // Reading files often precedes editing them
+      predictedDomains.push("editing");
+    }
+    if (hasTaskTool) {
+      predictedDomains.push("task-tracking");
+    }
+    if (hasBash && !hasTest && !hasLint && !hasTypecheck) {
+      predictedDomains.push("exploration");
+    }
+
+    // 2. File access patterns - extract directories from recent file paths
+    const recentDirs = new Set<string>();
+    for (const filePath of params.recentFilePaths ?? []) {
+      const dir = filePath.split("/").slice(0, -1).join("/");
+      if (dir) recentDirs.add(dir);
+    }
+
+    // Predict editing in recently read directories
+    for (const dir of recentDirs) {
+      predictedFiles.push(`${dir}/*`);
+      // Infer domain from directory name
+      const domain = this.inferDomainFromPath(dir);
+      if (domain) predictedDomains.push(domain);
+    }
+
+    // 3. Git uncommitted files - work likely continues there
+    for (const file of params.gitUncommittedFiles ?? []) {
+      predictedFiles.push(file);
+      const domain = this.inferDomainFromPath(file);
+      if (domain) predictedDomains.push(domain);
+    }
+
+    // 4. Find relevant memories to prefetch based on predicted domains/files
+    const allPredictedTerms = [
+      ...predictedDomains,
+      ...predictedFiles.map((f) => f.split("/").pop() ?? "").filter(Boolean),
+    ];
+
+    for (const term of allPredictedTerms) {
+      const termTokens = relevanceTokens(term);
+      if (termTokens.size === 0) continue;
+
+      for (const item of this.l2WarmStore.values()) {
+        const itemTokens = relevanceTokens(`${item.content} ${item.metadata.domains.join(" ")}`);
+        const score = overlapScore(termTokens, itemTokens);
+        if (score > 0.3 && !prefetchMemoryIds.includes(item.id)) {
+          prefetchMemoryIds.push(item.id);
+        }
+      }
+      // Also check L3 for high-value memories
+      for (const item of this.l3ColdArchive.values()) {
+        const itemTokens = relevanceTokens(`${item.content} ${item.metadata.domains.join(" ")}`);
+        const score = overlapScore(termTokens, itemTokens);
+        if (score > 0.4 && !prefetchMemoryIds.includes(item.id)) {
+          prefetchMemoryIds.push(item.id);
+        }
+      }
+    }
+
+    // Deduplicate
+    const uniqueDomains = [...new Set(predictedDomains)];
+    const uniqueFiles = [...new Set(predictedFiles)];
+    const uniquePrefetch = [...new Set(prefetchMemoryIds)].slice(0, 5); // Limit prefetch
+
+    // Confidence based on signal strength
+    let confidence = 0;
+    if (hasEdit) confidence += 0.4;
+    if (recentDirs.size > 0) confidence += 0.3;
+    if ((params.gitUncommittedFiles ?? []).length > 0) confidence += 0.2;
+    if (toolCalls.length > 0) confidence += 0.1;
+    confidence = Math.min(1, confidence);
+
+    return {
+      predictedDomains: uniqueDomains,
+      predictedFiles: uniqueFiles,
+      prefetchMemoryIds: uniquePrefetch,
+      confidence,
+    };
+  }
+
+  /**
+   * Infer domain from file path.
+   */
+  private inferDomainFromPath(path: string): string | null {
+    const lower = path.toLowerCase();
+    if (lower.includes("test") || lower.includes("spec")) return "testing";
+    if (lower.includes("auth") || lower.includes("login") || lower.includes("session")) return "auth";
+    if (lower.includes("db") || lower.includes("database") || lower.includes("prisma") || lower.includes("migration")) return "database";
+    if (lower.includes("api") || lower.includes("route") || lower.includes("endpoint")) return "api";
+    if (lower.includes("ui") || lower.includes("component") || lower.includes("css") || lower.includes("style")) return "frontend";
+    if (lower.includes("build") || lower.includes("vite") || lower.includes("webpack") || lower.includes("turbo")) return "build";
+    if (lower.includes("git") || lower.includes("workflow") || lower.includes("ci")) return "devops";
+    return null;
+  }
+
+  /**
+   * Promote predicted memories to L1 for next-turn prefetch.
+   */
+  private prefetchMemories(prediction: TrajectoryPrediction): ArbiterEvaluationResult["promotions"] {
+    const promotions: ArbiterEvaluationResult["promotions"] = [];
+
+    for (const memoryId of prediction.prefetchMemoryIds) {
+      // Check L2 first
+      const memory = this.l2WarmStore.get(memoryId) ?? this.l3ColdArchive.get(memoryId);
+      if (memory && !this.l1HotCache.has(memoryId)) {
+        promotions.push({
+          memoryId,
+          targetTier: "L1",
+          signalType: "anticipatory",
+          urgency: prediction.confidence,
+        });
+        // Actually promote it now (the arbiter evaluation will apply it)
+        memory.tier = "L1";
+        this.l1HotCache.set(memory.id, memory);
+        this.l2WarmStore.delete(memory.id);
+        this.l3ColdArchive.delete(memory.id);
+      }
+    }
+
+    return promotions;
+  }
+
+  private async autoExtractTurnMemory(userMsg: string, assistantReply: string): Promise<void> {
     // If user provided a critical rule or config preference, store as warm memory
     const preferenceMatch = userMsg.match(/(?:always|never|make sure to|remember to|use)\s+([^\.\n]+)/i);
     if (preferenceMatch && preferenceMatch[1]) {
       const id = `mem-pref-${Date.now()}`;
       const statement = preferenceMatch[1].trim();
       if (isInteractionScoped(`User preference: ${statement}`)) return;
-      this.addMemory({
+      await this.addMemory({
         id,
         content: `User preference: ${statement}`,
         bookmark: `User preference: ${statement.slice(0, 80)}`,

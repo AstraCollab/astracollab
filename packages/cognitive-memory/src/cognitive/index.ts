@@ -34,13 +34,41 @@ export {
   estimateTokens,
   extractIdentifiers,
   gistOf,
+  hybridScore,
+  hybridScoreBatch,
   isInteractionScoped,
   isLossyRewrite,
   normalise,
   overlapScore,
   relevanceTokens,
-  similarity
+  similarity,
+  DEFAULT_LEXICAL_WEIGHT,
+  DEFAULT_SEMANTIC_WEIGHT,
+  type HybridScoreResult,
 } from "./relevance.js"
+
+// Compaction
+export {
+  compactL3,
+  clusterByDomain,
+  shouldAutoCompact,
+  type CompactionOptions,
+  type CompactionResult,
+} from "./compaction.js"
+
+// Embedding providers
+export {
+  OnnxEmbeddingProvider,
+  HttpEmbeddingProvider,
+  NoOpEmbeddingProvider,
+  createEmbeddingProvider,
+  cosineSimilarity,
+  normalizeVector,
+} from "./embeddings.js"
+export type {
+  EmbeddingProvider,
+  EmbeddingConfig,
+} from "./embeddings.js"
 
 export type {
   MemoryTier,
@@ -60,5 +88,6 @@ export type {
   ArbiterEvaluationResult,
   ArbiterFn,
   CognitiveMemoryOptions,
-  CognitiveMemoryStateSnapshot
+  CognitiveMemoryStateSnapshot,
+  AccessLevel,
 } from "./types.js"

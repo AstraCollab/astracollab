@@ -25,6 +25,8 @@ import type {
   ProprioceptiveSelfModel,
 } from "not-another-harness";
 
+import { discoverSiblingProjectsSync } from "./workspace.js";
+
 export type MemoryBackendKind = "local" | "hosted";
 
 /** A contradiction, reduced to what any backend can answer. */
@@ -86,6 +88,18 @@ export type MemoryWrite = {
    * there next turn without anyone asking for it.
    */
   tier?: "L1" | "L2" | "L3";
+  /** Team ID for team-scoped memories. Optional. */
+  teamId?: string;
+  /** Access Control List for team-scoped memories. Optional. */
+  acl?: {
+    owner: string
+    entries: Array<{
+      teamId: string
+      accessLevel: "read" | "write" | "admin"
+      agentIds?: string[]
+    }>
+    publicRead?: boolean
+  };
 };
 
 /** What a write actually did, as opposed to what was asked for. */
@@ -115,7 +129,29 @@ export interface SessionMemory {
    * path that can wait before the request is composed — see `resolveInjection`
    * in `./session.ts`.
    */
-  planInjection(options?: { userMessage?: string; forceFull?: Iterable<string>; projectId?: string; agentId?: string }): Promise<MemoryInjectionReport>;
+  planInjection(options?: { 
+    userMessage?: string; 
+    forceFull?: Iterable<string>; 
+    projectId?: string; 
+    agentId?: string;
+    indexOnly?: boolean;
+  }): Promise<MemoryInjectionReport>;
+
+  /**
+   * Get full memory bodies for specific IDs.
+   * Used for streaming injection: fetch bodies for triggered memories after index is returned.
+   */
+  getMemoryBodies(ids: string[]): Promise<Map<string, string>>;
+
+  /**
+   * Get a full snapshot of the memory state (for export/backup).
+   */
+  getSnapshot(): Promise<import("not-another-harness").CognitiveMemoryStateSnapshot>;
+
+  /**
+   * Add a memory directly (for import/remember tool).
+   */
+  addMemory(item: import("not-another-harness").MemoryItem, tier: import("not-another-harness").MemoryTier): Promise<void>;
 
   /** Deterministic ranked lookup across every memory tier. */
   search(query: string, limit?: number): Promise<Array<{ item: MemoryItem; score: number }>>;
@@ -133,12 +169,22 @@ export interface SessionMemory {
   searchProject(options: {
     projectId?: string;
     agentId?: string;
+    teamId?: string;
     query: string;
     limit?: number;
   }): Promise<Array<{ item: MemoryItem; score: number }>>;
 
   /** Extraction, arbitration, budgeting and persistence for a finished turn. */
-  postTurnAsync(turn: { userMessage: string; assistantResponse: string; sessionId?: string; projectId?: string; agentId?: string }): Promise<void>;
+  postTurnAsync(turn: {
+    userMessage: string;
+    assistantResponse: string;
+    sessionId?: string; // Used by hosted backend for turn attribution
+    projectId?: string;
+    agentId?: string;
+    recentToolCalls?: Array<{ name: string; input?: Record<string, unknown> }>;
+    recentFilePaths?: string[];
+    gitUncommittedFiles?: string[];
+  }): Promise<void>;
 
   describe(): Promise<MemoryDescription>;
 
@@ -154,6 +200,11 @@ export interface SessionMemory {
   remember(entry: MemoryWrite): Promise<MemoryWriteResult>;
 
   /**
+   * Add a memory directly (for import/remember tool).
+   */
+  addMemory(item: import("not-another-harness").MemoryItem, tier: import("not-another-harness").MemoryTier): Promise<void>;
+
+  /**
    * Drop a memory by id. False when no such id was held.
    *
    * Corrections need this as much as additions need `remember`: storing the
@@ -164,6 +215,27 @@ export interface SessionMemory {
 
   /** Close a contradiction. False when there was no such id. */
   resolveTension(id: string, resolution: { resolvedBy: string; pattern: string }): Promise<boolean>;
+
+  /**
+   * Manually trigger L3 compaction/summarization.
+   * Returns null if not supported or no compaction model configured.
+   */
+  compactL3(): Promise<{
+    summarized: number;
+    archived: number;
+    conventionsCreated: number;
+    clusters: Array<{ domain: string; summary: string; memoryIds: string[]; convention: boolean }>;
+  } | null>;
+
+  /**
+   * Get the circuit breaker state for hosted backend (for debugging).
+   * Returns null for local backend.
+   */
+  getCircuitBreakerState?(): {
+    hot: string;
+    warm: string;
+    queueSize: number;
+  } | null;
 }
 
 const EMPTY_INJECTION: MemoryInjectionReport = { text: "", entries: [], totalTokens: 0, truncated: false };
@@ -216,13 +288,24 @@ export const localMemory = (options: {
    * peer that actually holds that scope. A local backend holds one
    * project/agent per instance, so without a peer registered here,
    * `searchProject` is a miss rather than a failure.
+   *
+   * If not provided, will auto-discover sibling projects under the same git root.
    */
   peers?: Map<string, SessionMemory>;
+  /**
+   * Working directory for auto-discovery of sibling projects.
+   * If peers is not provided and cwd is given, sibling projects with memory
+   * databases will be auto-registered as peers.
+   */
+  cwd?: string;
 }): SessionMemory => {
   let failure: string | null = null;
   const note = (error: unknown): void => {
     failure = error instanceof Error ? error.message : String(error);
   };
+
+  // Build peers map: use provided peers, or auto-discover if cwd given
+  const peers = options.peers ?? (options.cwd ? discoverSiblingProjectsSync(options.cwd) : new Map());
 
   return {
     backend: "local",
@@ -236,6 +319,7 @@ export const localMemory = (options: {
         return options.memory.planInjection({
           ...(injection.userMessage === undefined ? {} : { userMessage: injection.userMessage }),
           ...(injection.forceFull === undefined ? {} : { forceFull: injection.forceFull }),
+          ...(injection.indexOnly === undefined ? {} : { indexOnly: injection.indexOnly }),
         });
       } catch (error) {
         note(error);
@@ -243,20 +327,43 @@ export const localMemory = (options: {
       }
     },
 
+    async getMemoryBodies(ids) {
+      try {
+        return options.memory.getMemoryBodies(ids);
+      } catch (error) {
+        note(error);
+        return new Map();
+      }
+    },
+
+    async getSnapshot() {
+      return options.memory.getSnapshot();
+    },
+
+    async addMemory(item, tier) {
+      try {
+        await options.memory.addMemory(item, tier);
+      } catch (error) {
+        note(error);
+      }
+    },
+
     async search(query, limit) {
       try {
-        return limit === undefined ? options.memory.search(query) : options.memory.search(query, limit);
+        return limit === undefined
+          ? options.memory.search(query)
+          : options.memory.search(query, limit);
       } catch (error) {
         note(error);
         return [];
       }
     },
 
-    async searchProject({ projectId, agentId, query, limit }) {
+    async searchProject({ projectId, agentId, teamId, query, limit }) {
       // One project per instance: without a peer for the requested scope there
       // is nothing to search here, so a miss is the honest answer — not a
       // failure the turn has to survive.
-      const peer = options.peers?.get(`${projectId ?? "default"}\0${agentId ?? "default"}`);
+      const peer = peers.get(`${projectId ?? "default"}\0${agentId ?? "default"}\0${teamId ?? "default"}`);
       if (!peer) return [];
       try {
         return limit === undefined ? await peer.search(query) : await peer.search(query, limit);
@@ -271,6 +378,9 @@ export const localMemory = (options: {
         await options.memory.postTurnAsync({
           userMessage: turn.userMessage,
           assistantResponse: turn.assistantResponse,
+          recentToolCalls: turn.recentToolCalls,
+          recentFilePaths: turn.recentFilePaths,
+          gitUncommittedFiles: turn.gitUncommittedFiles,
         });
       } catch (error) {
         note(error);
@@ -312,7 +422,8 @@ export const localMemory = (options: {
         // not worth one, and the engine has no non-model path for it. Anything
         // short of an exact match is treated as a new fact rather than guessed
         // at — a wrong fold silently discards something the user just said.
-        const same = options.memory.search(content, 5).find(({ item }) => sameStatement(item.content, content));
+        const results = await options.memory.search(content, 5);
+        const same = results.find(({ item }) => sameStatement(item.content, content));
         if (same) return { stored: [same.item.id], merged: true };
 
         const tier = entry.tier ?? "L1";
@@ -326,6 +437,8 @@ export const localMemory = (options: {
             tier,
             projectId: "default",
             agentId: "default",
+            teamId: entry.teamId,
+            acl: entry.acl,
             metadata: {
               domains: entry.domains ?? [],
               projectId: "default",
@@ -365,6 +478,19 @@ export const localMemory = (options: {
         note(error);
         return false;
       }
+    },
+
+    async compactL3() {
+      try {
+        return await options.memory.compactL3();
+      } catch (error) {
+        note(error);
+        return null;
+      }
+    },
+
+    getCircuitBreakerState() {
+      return null;
     },
   };
 };

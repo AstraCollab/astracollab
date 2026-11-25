@@ -125,7 +125,7 @@ export const createReadonlyAgent = async (options: StudioAgentOptions): Promise<
     };
 
     const injection = await resolveInjection(state, prompt);
-    const turn = runTurn(state, prompt, {}, injection);
+    const turn = await runTurn(state, prompt, {}, injection);
 
     const spans: Span[] = [];
     const traced = traceRun(

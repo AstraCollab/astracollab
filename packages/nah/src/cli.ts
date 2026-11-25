@@ -119,7 +119,7 @@ const main = async (): Promise<number> => {
         // Memory is resolved before the request is composed, not inside runTurn,
         // which is synchronous. Without this the first turn of a session runs
         // with an empty memory block.
-        const turn = runTurn(state, prompt, {}, await resolveInjection(state, prompt));
+        const turn = await runTurn(state, prompt, {}, await resolveInjection(state, prompt));
         await renderTurn(turn.events);
         await turn.done;
         flushStopNotice(state, (line) => process.stdout.write(`${line}\n`));
@@ -155,7 +155,7 @@ const main = async (): Promise<number> => {
       await resumeSession(state);
     }
 
-    const turn = runTurn(state, prompt, {}, await resolveInjection(state, prompt));
+    const turn = await runTurn(state, prompt, {}, await resolveInjection(state, prompt));
     if (args.mode === "json") {
       for await (const event of turn.events) {
         process.stdout.write(`${JSON.stringify(event)}\n`);

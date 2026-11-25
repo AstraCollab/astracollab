@@ -59,7 +59,7 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
     // `/model`. `/session <id>`, `new` and `off` stay in the transcript.
     exclusive: true,
   },
-  { name: "compact", description: "Force transcript compaction (truncate mode)", argless: true },
+  { name: "compact", description: "Smart-compact transcript (flags: --preview, --no-smart, --auto)", argless: true },
   { name: "memory", description: "Show Cognitive Memory state (L0-L3 cache, tensions, guardrails)", argless: true },
   {
     name: "cogmem",

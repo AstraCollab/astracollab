@@ -316,6 +316,7 @@ export class MemoryStore {
       l1: byTier.L1.map((item) => ({ ...item, projectId: "default", agentId: "default", metadata: { ...item.metadata, projectId: "default", agentId: "default" } })),
       l2: byTier.L2.map((item) => ({ ...item, projectId: "default", agentId: "default", metadata: { ...item.metadata, projectId: "default", agentId: "default" } })),
       l3: byTier.L3.map((item) => ({ ...item, projectId: "default", agentId: "default", metadata: { ...item.metadata, projectId: "default", agentId: "default" } })),
+      episodic: [],
       stats: {
         totalTurnsProcessed: statsRow?.total_turns ?? 0,
         predictionsHit: statsRow?.predictions_hit ?? 0,
@@ -338,7 +339,16 @@ export class MemoryStore {
 
     let snapshot: CognitiveMemoryStateSnapshot
     try {
-      snapshot = JSON.parse(readFileSync(legacy, "utf8")) as CognitiveMemoryStateSnapshot
+      const parsed = JSON.parse(readFileSync(legacy, "utf8"))
+      // Ensure the parsed object has all required fields including episodic
+      snapshot = {
+        l0: parsed.l0 ?? { tensions: [], selfModel: { domains: {}, calibrationFactor: 1, activeDomains: [] }, activeTaskTrace: "" },
+        l1: parsed.l1 ?? [],
+        l2: parsed.l2 ?? [],
+        l3: parsed.l3 ?? [],
+        episodic: parsed.episodic ?? [],
+        stats: parsed.stats ?? { totalTurnsProcessed: 0, predictionsHit: 0, predictionsTotal: 0, tensionsDetected: 0 },
+      }
     } catch {
       return { imported: false, path: legacy }
     }

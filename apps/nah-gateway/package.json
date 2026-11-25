@@ -1,0 +1,62 @@
+{
+  "name": "nah-gateway",
+  "version": "0.0.1-beta.1",
+  "description": "The nah Gateway: a proxy service for LLM calls with token tracking, cost analytics, and admin dashboard. Like LiteLLM but built for nah.",
+  "type": "module",
+  "bin": {
+    "nah-gateway": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "license": "MIT",
+  "author": "AstraCollab",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/astracollab/astracollab.git",
+    "directory": "apps/nah-gateway"
+  },
+  "keywords": [
+    "gateway",
+    "proxy",
+    "llm",
+    "token-tracking",
+    "cost-analytics",
+    "ai-sdk",
+    "dashboard",
+    "nah"
+  ],
+  "scripts": {
+    "build": "vite build --config vite.ui.config.ts && vite build",
+    "dev": "vite --config vite.ui.config.ts",
+    "test": "vitest run",
+    "lint": "tsc --noEmit && tsc --noEmit -p tsconfig.ui.json",
+    "check-types": "tsc --noEmit && tsc --noEmit -p tsconfig.ui.json"
+  },
+  "dependencies": {
+    "ai": "^7.0.127",
+    "zod": "^4.3.6",
+    "ofetch": "^1.4.1",
+    "react": "^19",
+    "react-dom": "^19",
+    "react-router-dom": "^7.0.0",
+    "@tanstack/react-query": "^5.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/node": "^22.19.0",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.19",
+    "vite-plugin-dts": "^4.3.0",
+    "vitest": "^3.2.4"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

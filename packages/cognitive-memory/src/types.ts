@@ -15,7 +15,7 @@
  * apart when a new tier is added.
  */
 
-export type MemoryTier = "L0" | "L1" | "L2" | "L3"
+export type MemoryTier = "L0" | "L1" | "L2" | "L3" | "team"
 
 export type Impact = "low" | "medium" | "critical"
 
@@ -23,6 +23,12 @@ export type TensionStatus = "active" | "latent" | "resolved"
 
 /** Why a memory body was included. Each reason costs differently. */
 export type InclusionReason = "index" | "trigger" | "tension" | "guardrail"
+
+/** Where a statement came from. `rules` means no model was involved. */
+export type MemorySource = "rules" | "model" | "api"
+
+/** Scope of access for team-scoped memories */
+export type AccessLevel = "read" | "write" | "admin"
 
 /** Where a statement came from. `rules` means no model was involved. */
 export type MemorySource = "rules" | "model" | "api"
@@ -47,6 +53,18 @@ export interface Memory {
   /** Which library this memory belongs to. Null means the organisation-wide library.
    *  Derived from projectId + agentId when not explicitly set. */
   libraryId?: string | null
+  /** Team ID for team-scoped memories. Optional. */
+  teamId?: string
+  /** Access Control List for team-scoped memories. Optional. */
+  acl?: {
+    owner: string
+    entries: Array<{
+      teamId: string
+      accessLevel: "read" | "write" | "admin"
+      agentIds?: string[]
+    }>
+    publicRead?: boolean
+  }
   /** Epoch milliseconds. */
   createdAt: number
   lastAccessedAt: number
@@ -150,6 +168,7 @@ export interface Stats {
     byTier: Record<MemoryTier, number>
     byProject: Record<string, number>
     byAgent: Record<string, number>
+    byTeam: Record<string, number>
     sessions: number
     firstStoredAt: number
     lastAccessedAt: number
@@ -173,8 +192,20 @@ export interface RememberRequest {
     projectId: string
     /** Agent that created this memory. Required. */
     agentId: string
-    /** Type of agent (e.g., "coding", "research", "support"). Optional. */
+/** Type of agent (e.g., "coding", "research", "support"). Optional. */
     agentType?: string
+    /** Team ID for team-scoped memories. Optional. */
+    teamId?: string
+    /** Default ACL for items that don't specify one. */
+    acl?: {
+      owner: string
+      entries: Array<{
+        teamId: string
+        accessLevel: "read" | "write" | "admin"
+        agentIds?: string[]
+      }>
+      publicRead?: boolean
+    }
   }>
   /** Groups memories from one conversation. */
   sessionId?: string
@@ -184,6 +215,18 @@ export interface RememberRequest {
   agentId?: string
   /** Default agentType for items that don't specify one. */
   agentType?: string
+  /** Default teamId for items that don't specify one. */
+  teamId?: string
+  /** Default ACL for items that don't specify one. */
+  acl?: {
+    owner: string
+    entries: Array<{
+      teamId: string
+      accessLevel: "read" | "write" | "admin"
+      agentIds?: string[]
+    }>
+    publicRead?: boolean
+  }
   /** Which library to scope this operation to. Null means the organisation-wide library.
    *  @deprecated Use projectId + agentId instead. Kept for backward compatibility. */
   libraryId?: string | null
@@ -198,6 +241,8 @@ export interface ListMemoriesParams {
   agentId?: string
   /** Filter by agent type. */
   agentType?: string
+  /** Filter by team ID for team-scoped memories. */
+  teamId?: string
   /** Which library to scope the list to. Null means the organisation-wide library.
    *  @deprecated Use projectId + agentId instead. Kept for backward compatibility. */
   libraryId?: string | null
@@ -214,6 +259,8 @@ export interface RecallRequest {
   agentType?: string
   /** Include memories from all agents in the project (opt-in cross-agent recall). */
   includeAllAgents?: boolean
+  /** Filter by team ID for team-scoped memories. */
+  teamId?: string
   /** Which library to scope the recall to. Null means the organisation-wide library.
    *  @deprecated Use projectId + agentId instead. Kept for backward compatibility. */
   libraryId?: string | null
