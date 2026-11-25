@@ -30,6 +30,7 @@ import {
   openLedgerWork,
 } from "./auto-continue.js";
 import { traceTurn } from "./telemetry-export.js";
+import type { McpClient } from "./mcp/client.js";
 import { formatTaskLedger } from "./task-ledger.js";
 import { ratesFor } from "./rates.js";
 import { resolveTurnSpendUsd } from "./budget.js";
@@ -202,6 +203,9 @@ export type SessionState = {
   studio?: import("./telemetry-export.js").StudioTelemetry | null;
   /** The Gateway this session reports to, if one is running. */
   gateway?: import("./telemetry-export.js").StudioTelemetry | null;
+
+  /** Connected MCP client, when this session is running against a remote runtime. */
+  mcpClient?: McpClient | null;
 
   /** Tool calls made in the current turn (for trajectory prediction). */
   recentToolCalls?: Array<{ name: string; input?: Record<string, unknown> }>;
