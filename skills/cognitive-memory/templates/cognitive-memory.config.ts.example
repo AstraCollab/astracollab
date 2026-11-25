@@ -1,0 +1,103 @@
+/**
+ * Cognitive Memory Configuration Template
+ * Copy to cognitive-memory.config.ts and customize
+ * 
+ * For in-process engine: CognitiveMemoryOptions
+ * For service client: CognitiveMemoryConfig
+ */
+
+// ============================================================================
+// IN-PROCESS ENGINE (CognitiveMemory) — Zero Latency
+// ============================================================================
+/*
+import { CognitiveMemoryOptions } from "cogmemory";
+import { createEmbeddingProvider } from "cogmemory";
+
+export const cognitiveMemoryConfig: CognitiveMemoryOptions = {
+  // ── Identity (required) ──────────────────────────────────────────────
+  projectId: "my-project",
+  agentId: "my-agent",
+  agentType: "coding",  // "coding" | "research" | "support" | custom
+
+  // ── Token Budgets ────────────────────────────────────────────────────
+  maxL0Tokens: 2000,      // Pinned: tensions + self-model
+  maxL1Tokens: 2000,      // Hot cache: pre-staged for next turn
+  maxL2Tokens: 20000,     // Warm store: candidates for promotion
+  maxL3Tokens: 50000,     // Cold archive: compacted periodically
+  maxTotalTokens: 2000,   // Injection ceiling per turn
+
+  // ── Arbiter ──────────────────────────────────────────────────────────
+  // undefined = heuristic (free) | provide model-backed function
+  arbiter: undefined,
+
+  // ── Initial Self-Model ───────────────────────────────────────────────
+  initialSelfModel: {
+    domains: {},
+    calibrationFactor: 1.0,
+    activeDomains: [],
+  },
+
+  // ── Extraction & Reconciliation ──────────────────────────────────────
+  autoExtractMemories: true,
+  // extract: async (turn) => { ... },
+  // reconcile: async ({ items }) => { ... },
+
+  // ── Embeddings ───────────────────────────────────────────────────────
+  embeddingProvider: await createEmbeddingProvider({ type: "onnx" }),
+  lexicalWeight: 0.7,
+  semanticWeight: 0.3,
+
+  // ── Compaction ───────────────────────────────────────────────────────
+  compaction: {
+    // model: myModel,  // Required for compaction
+    minClusterSize: 20,
+    autoCompactThreshold: 500,
+    autoCompactInterval: 50,
+  },
+
+  // ── Persistence ──────────────────────────────────────────────────────
+  onPersist: async (snapshot) => {
+    await fs.writeFile(".memory/snapshot.json", JSON.stringify(snapshot));
+  },
+
+  // ── Episodic ─────────────────────────────────────────────────────────
+  episodic: {
+    maxEpisodes: 1000,
+    autoRecord: true,
+    minSteps: 3,
+  },
+};
+*/
+
+// ============================================================================
+// SERVICE CLIENT (Cogmem) — HTTP, Multi-Agent
+// ============================================================================
+/*
+import { CognitiveMemoryConfig } from "cogmemory";
+
+export const cognitiveMemoryConfig: CognitiveMemoryConfig = {
+  apiKey: process.env.COGMEM_API_KEY ?? "",
+  baseUrl: process.env.COGMEM_BASE_URL ?? "https://memory.myorg.com",
+  timeout: 30_000,
+  retry: 3,
+  debug: true,
+  projectId: "my-project",
+  agentId: "my-agent",
+  agentType: "coding",
+};
+*/
+
+// ============================================================================
+// USAGE
+// ============================================================================
+/*
+// In-process:
+import { CognitiveMemory } from "cogmemory";
+import { cognitiveMemoryConfig } from "./cognitive-memory.config";
+const memory = new CognitiveMemory(cognitiveMemoryConfig);
+
+// Service:
+import { createClient } from "cogmemory";
+import { cognitiveMemoryConfig } from "./cognitive-memory-service.config";
+const memory = createClient(cognitiveMemoryConfig);
+*/

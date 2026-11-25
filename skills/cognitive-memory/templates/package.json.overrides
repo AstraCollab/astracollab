@@ -1,0 +1,28 @@
+{
+  "name": "your-project",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "memory:init:local": "npx tsx scripts/init-local.ts",
+    "memory:init:service": "npx tsx scripts/init-service.ts",
+    "memory:migrate:mem0": "npx tsx scripts/migrate-mem0.ts",
+    "memory:migrate:letta": "npx tsx scripts/migrate-letta.ts",
+    "memory:benchmark": "npx tsx scripts/benchmark.ts",
+    "memory:install": "npx tsx scripts/install.ts"
+  },
+  "dependencies": {
+    "cogmemory": "^0.0.1-beta.4",
+    "ai": "^7.0.0",
+    "zod": "^3.25.76",
+    "ofetch": "^1.4.1",
+    "onnxruntime-node": "^1.18.0",
+    "@xenova/transformers": "^2.17.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0",
+    "tsx": "^4.19.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
