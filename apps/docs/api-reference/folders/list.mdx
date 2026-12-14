@@ -5,7 +5,7 @@ description: 'Retrieve a list of folders from your storage'
 
 ## List Folders
 
-Retrieve a paginated list of folders from your storage. You can filter by parent folder and other criteria.
+Retrieve the folders in your storage. You can filter by parent folder.
 
 ### Endpoint
 
@@ -17,17 +17,12 @@ GET /folders
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `page` | number | No | Page number (default: 1) |
-| `limit` | number | No | Number of folders per page (default: 20, max: 100) |
-| `parentFolderId` | string | No | Filter folders by parent folder ID (null for root) |
-| `search` | string | No | Search folders by name |
-| `sortBy` | string | No | Sort field ("name", "createdAt", "updatedAt", "fileCount") |
-| `sortOrder` | string | No | Sort order ("asc" or "desc", default: "asc") |
+| `parentFolderId` | string | No | Filter folders by parent folder ID (omit for root) |
 
 ### Example Request
 
 ```bash
-curl -X GET "https://api.astracollab.app/v1/folders?page=1&limit=20&parentFolderId=folder_123" \
+curl -X GET "https://api.astracollab.app/v1/folders?parentFolderId=folder_123" \
   -H "Authorization: Bearer your-api-key-here"
 ```
 
@@ -36,40 +31,22 @@ curl -X GET "https://api.astracollab.app/v1/folders?page=1&limit=20&parentFolder
 ```json
 {
   "success": true,
-  "data": {
-    "folders": [
-      {
-        "id": "folder_4567890abcdef123",
-        "name": "My Documents",
-        "description": "Personal documents and files",
-        "parentFolderId": "folder_123",
-        "path": "/Work/My Documents",
-        "createdAt": "2024-01-15T10:30:00Z",
-        "updatedAt": "2024-01-15T10:30:00Z",
-        "fileCount": 15,
-        "totalSize": 52428800
-      },
-      {
-        "id": "folder_7890abcdef123456",
-        "name": "Photos",
-        "description": "Photo collection",
-        "parentFolderId": "folder_123",
-        "path": "/Work/Photos",
-        "createdAt": "2024-01-14T15:20:00Z",
-        "updatedAt": "2024-01-15T09:45:00Z",
-        "fileCount": 42,
-        "totalSize": 1073741824
-      }
-    ],
-    "pagination": {
-      "page": 1,
-      "limit": 20,
-      "total": 45,
-      "totalPages": 3,
-      "hasNext": true,
-      "hasPrev": false
+  "data": [
+    {
+      "id": "folder_4567890abcdef123",
+      "name": "My Documents",
+      "parentFolderId": "folder_123",
+      "createdAt": "2024-01-15T10:30:00Z",
+      "updatedAt": "2024-01-15T10:30:00Z"
+    },
+    {
+      "id": "folder_7890abcdef123456",
+      "name": "Photos",
+      "parentFolderId": "folder_123",
+      "createdAt": "2024-01-14T15:20:00Z",
+      "updatedAt": "2024-01-15T09:45:00Z"
     }
-  }
+  ]
 }
 ```
 
@@ -79,30 +56,11 @@ curl -X GET "https://api.astracollab.app/v1/folders?page=1&limit=20&parentFolder
 |----------|------|-------------|
 | `id` | string | Unique folder identifier |
 | `name` | string | Folder name |
-| `description` | string | Optional folder description |
-| `parentFolderId` | string | Parent folder ID (null if root) |
-| `path` | string | Full path to the folder |
+| `parentFolderId` | string | Parent folder ID (omitted if root) |
 | `createdAt` | string | ISO 8601 timestamp of creation |
 | `updatedAt` | string | ISO 8601 timestamp of last update |
-| `fileCount` | number | Number of files in the folder |
-| `totalSize` | number | Total size of files in bytes |
 
 ### Error Responses
-
-#### Invalid Parameters
-
-```json
-{
-  "success": false,
-  "error": {
-    "code": "INVALID_PARAMETERS",
-    "message": "Invalid query parameters",
-    "details": {
-      "limit": "Must be between 1 and 100"
-    }
-  }
-}
-```
 
 #### Parent Folder Not Found
 
@@ -118,35 +76,11 @@ curl -X GET "https://api.astracollab.app/v1/folders?page=1&limit=20&parentFolder
 
 ### Get Root Folders
 
-To get folders at the root level (no parent):
+To get folders at the root level, omit `parentFolderId`:
 
 ```bash
-curl -X GET "https://api.astracollab.app/v1/folders?parentFolderId=null" \
+curl -X GET "https://api.astracollab.app/v1/folders" \
   -H "Authorization: Bearer your-api-key-here"
-```
-
-### Search Folders
-
-Search for folders by name:
-
-```bash
-curl -X GET "https://api.astracollab.app/v1/folders?search=documents" \
-  -H "Authorization: Bearer your-api-key-here"
-```
-
-### Sort Options
-
-Sort folders by different criteria:
-
-```bash
-# Sort by name (alphabetical)
-curl -X GET "https://api.astracollab.app/v1/folders?sortBy=name&sortOrder=asc"
-
-# Sort by creation date (newest first)
-curl -X GET "https://api.astracollab.app/v1/folders?sortBy=createdAt&sortOrder=desc"
-
-# Sort by file count (most files first)
-curl -X GET "https://api.astracollab.app/v1/folders?sortBy=fileCount&sortOrder=desc"
 ```
 
 ### SDK Examples
@@ -164,45 +98,28 @@ import { AstraCollabClient } from '@astracollab/js';
 const client = new AstraCollabClient({ apiKey: 'your-api-key' });
 
 // List all folders
-const folders = await client.folders.list();
+const folders = await client.listFolders();
 
 // List folders in a specific parent
-const subfolders = await client.folders.list({
-  parentFolderId: 'folder_123',
-  page: 1,
-  limit: 20
-});
-
-// Search folders
-const searchResults = await client.folders.list({
-  search: 'documents',
-  sortBy: 'name',
-  sortOrder: 'asc'
-});
+const subfolders = await client.listFolders('folder_123');
 ```
 
-```typescript Next.js SDK
-import { useFolders } from '@astracollab/nextjs';
+```typescript Next.js Server Component
+import { AstraCollabClient } from '@astracollab/js';
 
-function FolderList({ parentFolderId }) {
-  const { folders, isLoading, error } = useFolders({
-    parentFolderId,
-    page: 1,
-    limit: 20,
-    sortBy: 'name',
-    sortOrder: 'asc'
-  });
+const client = new AstraCollabClient({
+  apiKey: process.env.ASTRACOLLAB_API_KEY!
+});
 
-  if (isLoading) return <div>Loading folders...</div>;
-  if (error) return <div>Error: {error.message}</div>;
+export default async function FolderList({ parentFolderId }) {
+  const folders = await client.listFolders(parentFolderId);
 
   return (
     <div>
-      {folders.map(folder => (
+      {folders.map((folder) => (
         <div key={folder.id}>
           <h3>{folder.name}</h3>
-          <p>{folder.description}</p>
-          <p>Files: {folder.fileCount} | Size: {folder.totalSize} bytes</p>
+          <p>Parent: {folder.parentFolderId ?? 'root'}</p>
         </div>
       ))}
     </div>
@@ -218,7 +135,7 @@ To build a complete folder tree, you can recursively fetch subfolders:
 
 ```javascript
 const buildFolderTree = async (parentFolderId = null) => {
-  const folders = await client.folders.list({ parentFolderId });
+  const folders = await client.listFolders(parentFolderId);
   
   const tree = await Promise.all(
     folders.map(async (folder) => ({
@@ -233,14 +150,22 @@ const buildFolderTree = async (parentFolderId = null) => {
 
 ### Breadcrumb Navigation
 
-You can build breadcrumb navigation using the folder path:
+Build breadcrumb navigation by walking `parentFolderId`:
 
 ```javascript
-const getBreadcrumbs = (folderPath) => {
-  const pathParts = folderPath.split('/').filter(Boolean);
-  return pathParts.map((part, index) => ({
-    name: part,
-    path: '/' + pathParts.slice(0, index + 1).join('/')
-  }));
+const getBreadcrumbs = async (folderId) => {
+  const folders = await client.listFolders();
+  const byId = new Map(folders.map((folder) => [folder.id, folder]));
+  const crumbs = [];
+
+  let current = byId.get(folderId);
+  while (current) {
+    crumbs.unshift(current);
+    current = current.parentFolderId
+      ? byId.get(current.parentFolderId)
+      : undefined;
+  }
+
+  return crumbs;
 };
 ```

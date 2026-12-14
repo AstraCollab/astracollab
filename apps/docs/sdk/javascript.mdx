@@ -150,12 +150,15 @@ const folders = await client.listFolders(parentFolderId);
 #### Create Folder
 
 ```javascript
-const folder = await client.createFolder(name, parentFolderId);
+const folder = await client.createFolder({
+  name: 'Documents',
+  parentFolderId
+});
 ```
 
 **Parameters:**
-- `name` (string, required): Folder name
-- `parentFolderId` (string, optional): Parent folder ID
+- `options.name` (string, required): Folder name
+- `options.parentFolderId` (string, optional): Parent folder ID
 
 **Returns:** Created folder object
 
@@ -172,11 +175,11 @@ const keys = await client.listApiKeys();
 #### Create API Key
 
 ```javascript
-const key = await client.createApiKey(name);
+const key = await client.createApiKey({ name: 'Production App Key' });
 ```
 
 **Parameters:**
-- `name` (string, required): API key name
+- `options.name` (string, required): API key name
 
 **Returns:** Created API key object
 

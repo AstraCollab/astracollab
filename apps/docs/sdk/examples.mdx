@@ -345,9 +345,9 @@ function LargeFileUpload() {
   const handleLargeFileUpload = async (file) => {
     if (file.size > 100 * 1024 * 1024) { // 100MB
       setUploadStatus('starting-multipart');
-      
+
       try {
-        // Start multipart upload
+        // 1. Reserve the file and get one presigned URL per chunk
         const multipartResponse = await fetch(`${config.baseURL}/v1/files/multipart-upload-start`, {
           method: 'POST',
           headers: {
@@ -362,33 +362,34 @@ function LargeFileUpload() {
           })
         });
 
-        const { uploadId, presignedUrls } = await multipartResponse.json();
-        
+        const { data: start } = await multipartResponse.json();
+        const { uploadId, fileId, key, presignedUrls } = start;
+
         setUploadStatus('uploading-chunks');
-        
-        // Upload chunks
+
+        // 2. PUT each chunk directly to its presigned URL and keep the ETag
         const chunkSize = 15 * 1024 * 1024; // 15MB
-        const chunks = [];
-        
-        for (let i = 0; i < presignedUrls.length; i++) {
-          const start = i * chunkSize;
-          const end = Math.min(start + chunkSize, file.size);
-          const chunk = file.slice(start, end);
-          
-          await fetch(presignedUrls[i].url, {
-            method: 'PUT',
-            body: chunk
-          });
-          
-          chunks.push({
-            partNumber: i + 1,
-            etag: `"etag-${i + 1}"` // In real implementation, get actual ETag
-          });
-        }
-        
+        const parts = await Promise.all(
+          presignedUrls.map(async ({ url, partNumber }) => {
+            const offset = (partNumber - 1) * chunkSize;
+            const chunk = file.slice(offset, offset + chunkSize);
+
+            const response = await fetch(url, {
+              method: 'PUT',
+              body: chunk,
+              headers: { 'Content-Type': 'application/octet-stream' }
+            });
+
+            return {
+              partNumber,
+              etag: response.headers.get('etag')
+            };
+          })
+        );
+
         setUploadStatus('completing-upload');
-        
-        // Complete multipart upload
+
+        // 3. Complete the upload with every part's ETag
         await fetch(`${config.baseURL}/v1/files/multipart-upload-complete`, {
           method: 'POST',
           headers: {
@@ -397,10 +398,12 @@ function LargeFileUpload() {
           },
           body: JSON.stringify({
             uploadId,
-            parts: chunks
+            fileId,
+            key,
+            parts
           })
         });
-        
+
         setUploadStatus('completed');
       } catch (error) {
         setUploadStatus('error');

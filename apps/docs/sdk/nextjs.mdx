@@ -199,12 +199,14 @@ interface UploadServiceConfig {
 `uploadFiles` batches through the upload service. Tune concurrency and
 chunking when you have many files, large files, or flaky networks:
 
-| Option | Default behavior | When to change it |
+| Option | Default | When to change it |
 | --- | --- | --- |
-| `chunkSize` | Service default (~5 MB chunks) | Lower it on unstable connections so a failed chunk costs less; raise it to cut request overhead on fast links |
-| `maxConcurrentFiles` | Small default parallelism | Raise for bulk ingest of many small files; lower on mobile or metered connections |
-| `maxConcurrentChunks` | Small default parallelism | Raise when uploading a few very large files to saturate bandwidth |
-| `retryAttempts` | Limited retries per chunk | Raise for background/overnight transfers where you prefer retries over surfacing errors |
+| `maxConcurrentFiles` | `3` | Raise for bulk ingest of many small files; lower on mobile or metered connections |
+| `retryAttempts` | `2` | Raise for background/overnight transfers where you prefer retries over surfacing errors |
+
+Large-file chunks are fixed at 15MB (S3's minimum part size is 5MB). For a
+custom part size, call `startMultipartUpload` directly and slice the file
+yourself.
 
 ```tsx
 const uploadService = useUploadService({
@@ -216,9 +218,7 @@ const uploadService = useUploadService({
 await uploadService.uploadMultipleFiles({
   files: filesToUpload,
   folderId: 'ingest-2026',
-  chunkSize: 10 * 1024 * 1024, // 10 MB chunks
   maxConcurrentFiles: 2,
-  maxConcurrentChunks: 4,
   retryAttempts: 5,
   onProgress: (map) => setProgress(new Map(map)),
   onSuccess: (results) => console.log(`Uploaded ${results.length} files`),

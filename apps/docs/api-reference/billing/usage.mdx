@@ -294,71 +294,33 @@ import { AstraCollabClient } from '@astracollab/js';
 
 const client = new AstraCollabClient({ apiKey: 'your-api-key' });
 
-// Get monthly usage
-const monthlyUsage = await client.billing.getUsage({
-  period: 'month',
-  granularity: 'day'
-});
+// Get per-period usage history
+const usage = await client.getUsageHistory();
 
-// Get custom date range
-const customUsage = await client.billing.getUsage({
-  start: '2024-01-01T00:00:00Z',
-  end: '2024-01-31T23:59:59Z',
-  granularity: 'day'
-});
-
-console.log('Total storage used:', monthlyUsage.summary.storage.total);
-console.log('Peak requests:', monthlyUsage.summary.requests.peak);
+console.log('Periods:', usage.length);
+console.log('Latest storage (GB):', usage.at(-1)?.storageGB);
+console.log('Latest file count:', usage.at(-1)?.filesCount);
 ```
 
-```typescript Next.js SDK
-import { useBillingUsage } from '@astracollab/nextjs';
+```typescript Next.js Server Component
+import { AstraCollabClient } from '@astracollab/js';
 
-function UsageDashboard() {
-  const { usage, isLoading, error } = useBillingUsage({
-    period: 'month',
-    granularity: 'day'
-  });
+const client = new AstraCollabClient({
+  apiKey: process.env.ASTRACOLLAB_API_KEY!
+});
 
-  if (isLoading) return <div>Loading usage data...</div>;
-  if (error) return <div>Error: {error.message}</div>;
-
-  const formatBytes = (bytes) => {
-    const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
-    if (bytes === 0) return '0 Bytes';
-    const i = Math.floor(Math.log(bytes) / Math.log(1024));
-    return Math.round(bytes / Math.pow(1024, i) * 100) / 100 + ' ' + sizes[i];
-  };
+export default async function UsageHistory() {
+  const usage = await client.getUsageHistory();
 
   return (
     <div>
-      <h2>Usage Statistics</h2>
-      
-      <div>
-        <h3>Summary</h3>
-        <p>Storage: {formatBytes(usage.summary.storage.total)}</p>
-        <p>Requests: {usage.summary.requests.total.toLocaleString()}</p>
-        <p>Files: {usage.summary.files.total.toLocaleString()}</p>
-        <p>Bandwidth: {formatBytes(usage.summary.bandwidth.upload)} uploaded, {formatBytes(usage.summary.bandwidth.download)} downloaded</p>
-      </div>
-      
-      <div>
-        <h3>File Types</h3>
-        {Object.entries(usage.breakdown.byFileType).map(([type, data]) => (
-          <div key={type}>
-            <strong>{type}:</strong> {data.count} files ({formatBytes(data.size)}) - {data.percentage}%
-          </div>
-        ))}
-      </div>
-      
-      <div>
-        <h3>API Endpoints</h3>
-        {Object.entries(usage.breakdown.byEndpoint).map(([endpoint, data]) => (
-          <div key={endpoint}>
-            <strong>{endpoint}:</strong> {data.count.toLocaleString()} requests - {data.percentage}%
-          </div>
-        ))}
-      </div>
+      <h2>Usage History</h2>
+      {usage.map((period) => (
+        <div key={period.period}>
+          <strong>{period.period}</strong>: {period.filesCount} files,{' '}
+          {period.storageGB} GB
+        </div>
+      ))}
     </div>
   );
 }
@@ -372,18 +334,26 @@ Analyze usage patterns and trends:
 
 ```javascript
 const analyzeUsageTrends = (usage) => {
-  const trends = {
-    storage: {
-      trend: usage.projections.storage.currentTrend,
-      growth: ((usage.summary.storage.total - usage.summary.storage.average * 30) / (usage.summary.storage.average * 30)) * 100
+  if (usage.length < 2) {
+    return { storageGB: null, filesCount: null };
+  }
+
+  const first = usage[0];
+  const last = usage.at(-1);
+  const growth = (from, to) => (from ? ((to - from) / from) * 100 : 0);
+
+  return {
+    storageGB: {
+      from: first.storageGB,
+      to: last.storageGB,
+      growth: growth(first.storageGB, last.storageGB)
     },
-    requests: {
-      trend: usage.projections.requests.currentTrend,
-      growth: ((usage.summary.requests.total - usage.summary.requests.average * 30) / (usage.summary.requests.average * 30)) * 100
+    filesCount: {
+      from: first.filesCount,
+      to: last.filesCount,
+      growth: growth(first.filesCount, last.filesCount)
     }
   };
-  
-  return trends;
 };
 ```
 
@@ -392,11 +362,14 @@ const analyzeUsageTrends = (usage) => {
 Set up usage monitoring and alerts:
 
 ```javascript
-const checkUsageThresholds = (usage) => {
+const checkUsageThresholds = (billing) => {
   const alerts = [];
-  
-  // Storage threshold alerts
-  const storagePercentage = (usage.summary.storage.total / (100 * 1024 * 1024 * 1024)) * 100; // Assuming 100GB limit
+  const sub = billing.subscription;
+  const capacityGB = sub.includedStorageGB + sub.additionalStorageGB;
+  const storagePercentage = capacityGB
+    ? (sub.currentUsageGB / capacityGB) * 100
+    : 0;
+
   if (storagePercentage > 90) {
     alerts.push({
       type: 'critical',
@@ -408,16 +381,7 @@ const checkUsageThresholds = (usage) => {
       message: `Storage usage is at ${storagePercentage.toFixed(1)}%`
     });
   }
-  
-  // Request threshold alerts
-  const requestPercentage = (usage.summary.requests.total / (50000 * 24 * 30)) * 100; // Assuming 50k/hour limit
-  if (requestPercentage > 90) {
-    alerts.push({
-      type: 'critical',
-      message: `Request usage is at ${requestPercentage.toFixed(1)}%`
-    });
-  }
-  
+
   return alerts;
 };
 ```
@@ -427,28 +391,13 @@ const checkUsageThresholds = (usage) => {
 Calculate costs based on usage:
 
 ```javascript
-const calculateCosts = (usage, plan) => {
-  const baseCost = plan.price;
-  let overageCost = 0;
-  
-  // Calculate storage overage
-  const storageLimit = plan.features.storage.limit;
-  if (usage.summary.storage.total > storageLimit) {
-    const overage = usage.summary.storage.total - storageLimit;
-    overageCost += (overage / (1024 * 1024 * 1024)) * 0.02; // $0.02 per GB
-  }
-  
-  // Calculate request overage
-  const requestLimit = plan.features.requests.limit * 24 * 30; // Monthly limit
-  if (usage.summary.requests.total > requestLimit) {
-    const overage = usage.summary.requests.total - requestLimit;
-    overageCost += (overage / 1000) * 0.01; // $0.01 per 1000 requests
-  }
-  
+const calculateCosts = (billing) => {
+  const { base, overage, total } = billing.subscription.monthlyCost;
+
   return {
-    baseCost,
-    overageCost,
-    totalCost: baseCost + overageCost
+    baseCost: base / 100,
+    overageCost: overage / 100,
+    totalCost: total / 100
   };
 };
 ```

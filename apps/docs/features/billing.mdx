@@ -5,91 +5,57 @@ description: "Per-user and per-storage billing with usage tracking and overage m
 
 ## Billing & Usage
 
-AstraCollab offers transparent, predictable pricing with per-user and per-storage billing. Monitor your usage, track costs, and manage your subscription with ease.
+AstraCollab bills each organization on a base plan plus storage overage. The
+billing API reports the organization's current subscription, storage usage,
+and period-by-period history.
 
 ## Pricing Plans
 
-### Free Plan
-- **Price**: $0/month
-- **Included Storage**: 2GB
-- **No API access**
-
-### Creator Plan
-- **Price**: $8/user/month
-- **Included Storage**: 100GB per user
-- **Additional Storage**: $0.05/GB/month
-- **Full API Access**
-
+Plans differ by included storage, request rate limit, maximum file size, and
+API key limit. See the [billing overview](/api-reference/billing/overview#available-plans)
+for the current plan table.
 
 ## Usage Tracking
 
 ### Storage Usage
 
-Monitor your storage consumption in real-time:
+Read the current subscription and render storage consumption:
 
 ```tsx
-import { useBilling } from '@astracollab/nextjs';
+import { AstraCollabClient } from '@astracollab/js';
 
-function StorageUsage() {
-  const { billing, isLoading } = useBilling(
-    'https://api.astracollab.app',
-    process.env.ASTRACOLLAB_API_KEY
-  );
+const client = new AstraCollabClient({
+  apiKey: process.env.ASTRACOLLAB_API_KEY!
+});
 
-  if (isLoading) return <div>Loading usage data...</div>;
-
-  const { subscription } = billing;
-  const usagePercentage = (subscription.currentUsageGB / subscription.includedStorageGB) * 100;
+export default async function StorageUsage() {
+  const { subscription } = await client.getBillingInfo();
+  const capacityGB =
+    subscription.includedStorageGB + subscription.additionalStorageGB;
+  const usagePercentage = capacityGB
+    ? (subscription.currentUsageGB / capacityGB) * 100
+    : 0;
 
   return (
     <div>
       <h3>Storage Usage</h3>
       <div className="usage-bar">
-        <div 
-          className="usage-fill" 
+        <div
+          className="usage-fill"
           style={{ width: `${Math.min(usagePercentage, 100)}%` }}
         />
       </div>
-      <p>{subscription.currentUsageGB}GB / {subscription.includedStorageGB}GB</p>
+      <p>
+        {subscription.currentUsageGB}GB / {capacityGB}GB
+      </p>
       <p>{usagePercentage.toFixed(1)}% used</p>
-      
+
       {subscription.overageGB > 0 && (
         <p className="warning">
-          Overage: {subscription.overageGB}GB (${subscription.monthlyCost.overage})
+          Overage: {subscription.overageGB}GB ($
+          {(subscription.monthlyCost.overage / 100).toFixed(2)})
         </p>
       )}
-    </div>
-  );
-}
-```
-
-### API Usage
-
-Track your API request consumption:
-
-```tsx
-function APIUsage() {
-  const { billing } = useBilling(
-    'https://api.astracollab.app',
-    process.env.ASTRACOLLAB_API_KEY
-  );
-
-  const { subscription } = billing;
-  const requestsUsed = subscription.apiRequestsUsed || 0;
-  const requestsLimit = subscription.apiRequestsLimit || 10000;
-  const requestsPercentage = (requestsUsed / requestsLimit) * 100;
-
-  return (
-    <div>
-      <h3>API Usage</h3>
-      <div className="usage-bar">
-        <div 
-          className="usage-fill" 
-          style={{ width: `${Math.min(requestsPercentage, 100)}%` }}
-        />
-      </div>
-      <p>{requestsUsed.toLocaleString()} / {requestsLimit.toLocaleString()} requests</p>
-      <p>{requestsPercentage.toFixed(1)}% used</p>
     </div>
   );
 }
@@ -102,13 +68,14 @@ function APIUsage() {
 Get detailed billing information:
 
 ```tsx
-function BillingInfo() {
-  const { billing } = useBilling(
-    'https://api.astracollab.app',
-    process.env.ASTRACOLLAB_API_KEY
-  );
+import { AstraCollabClient } from '@astracollab/js';
 
-  const { subscription } = billing;
+const client = new AstraCollabClient({
+  apiKey: process.env.ASTRACOLLAB_API_KEY!
+});
+
+export default async function BillingInfo() {
+  const { subscription } = await client.getBillingInfo();
 
   return (
     <div>
@@ -116,10 +83,21 @@ function BillingInfo() {
       <div>
         <p><strong>Plan:</strong> {subscription.plan}</p>
         <p><strong>Status:</strong> {subscription.status}</p>
-        <p><strong>Users:</strong> {subscription.userCount}</p>
-        <p><strong>Base Cost:</strong> ${subscription.monthlyCost.base}</p>
-        <p><strong>Overage Cost:</strong> ${subscription.monthlyCost.overage}</p>
-        <p><strong>Total Cost:</strong> ${subscription.monthlyCost.total}</p>
+        <p><strong>Files:</strong> {subscription.filesCount}</p>
+        <p><strong>Included Storage:</strong> {subscription.includedStorageGB}GB</p>
+        <p><strong>Additional Storage:</strong> {subscription.additionalStorageGB}GB</p>
+        <p>
+          <strong>Base Cost:</strong> $
+          {(subscription.monthlyCost.base / 100).toFixed(2)}
+        </p>
+        <p>
+          <strong>Overage Cost:</strong> $
+          {(subscription.monthlyCost.overage / 100).toFixed(2)}
+        </p>
+        <p>
+          <strong>Total Cost:</strong> $
+          {(subscription.monthlyCost.total / 100).toFixed(2)}
+        </p>
       </div>
     </div>
   );
@@ -131,13 +109,14 @@ function BillingInfo() {
 View historical usage data:
 
 ```tsx
-function UsageHistory() {
-  const { billing } = useBilling(
-    'https://api.astracollab.app',
-    process.env.ASTRACOLLAB_API_KEY
-  );
+import { AstraCollabClient } from '@astracollab/js';
 
-  const { usageHistory } = billing;
+const client = new AstraCollabClient({
+  apiKey: process.env.ASTRACOLLAB_API_KEY!
+});
+
+export default async function UsageHistory() {
+  const usageHistory = await client.getUsageHistory();
 
   return (
     <div>
@@ -148,7 +127,6 @@ function UsageHistory() {
             <th>Period</th>
             <th>Files</th>
             <th>Storage (GB)</th>
-            <th>API Requests</th>
           </tr>
         </thead>
         <tbody>
@@ -157,7 +135,6 @@ function UsageHistory() {
               <td>{period.period}</td>
               <td>{period.filesCount}</td>
               <td>{period.storageGB}</td>
-              <td>{period.apiRequests}</td>
             </tr>
           ))}
         </tbody>
@@ -171,74 +148,25 @@ function UsageHistory() {
 
 ### Storage Costs
 
-Understand how storage costs are calculated:
+The billing response already includes the computed overage cost:
 
 ```tsx
-function StorageCostBreakdown() {
-  const { billing } = useBilling(
-    'https://api.astracollab.app',
-    process.env.ASTRACOLLAB_API_KEY
-  );
-
-  const { subscription } = billing;
-  const includedStorage = subscription.includedStorageGB;
-  const currentUsage = subscription.currentUsageGB;
-  const overage = Math.max(0, currentUsage - includedStorage);
-  
-  const overageRate = {
-    'creator': 0.03,
-    'studio': 0.025,
-    'production': 0.02
-  }[subscription.plan];
-
-  const overageCost = overage * overageRate;
-
+function StorageCostBreakdown({ subscription }) {
   return (
     <div>
       <h3>Storage Cost Breakdown</h3>
       <div>
-        <p>Included Storage: {includedStorage}GB (included in plan)</p>
-        <p>Current Usage: {currentUsage}GB</p>
-        <p>Overage: {overage}GB</p>
-        <p>Overage Rate: ${overageRate}/GB/month</p>
-        <p>Overage Cost: ${overageCost.toFixed(2)}</p>
-      </div>
-    </div>
-  );
-}
-```
-
-### User Costs
-
-Calculate per-user costs:
-
-```tsx
-function UserCostBreakdown() {
-  const { billing } = useBilling(
-    'https://api.astracollab.app',
-    process.env.ASTRACOLLAB_API_KEY
-  );
-
-  const { subscription } = billing;
-  const userCount = subscription.userCount;
-  
-  const planPricing = {
-    'creator': 12,
-    'studio': 25,
-    'production': 45
-  };
-
-  const userCost = planPricing[subscription.plan];
-  const totalUserCost = userCount * userCost;
-
-  return (
-    <div>
-      <h3>User Cost Breakdown</h3>
-      <div>
-        <p>Plan: {subscription.plan}</p>
-        <p>Users: {userCount}</p>
-        <p>Cost per User: ${userCost}/month</p>
-        <p>Total User Cost: ${totalUserCost}/month</p>
+        <p>Included Storage: {subscription.includedStorageGB}GB</p>
+        <p>Additional Storage: {subscription.additionalStorageGB}GB</p>
+        <p>Current Usage: {subscription.currentUsageGB}GB</p>
+        <p>Overage: {subscription.overageGB}GB</p>
+        <p>
+          Overage Cost: $
+          {(subscription.monthlyCost.overage / 100).toFixed(2)}
+        </p>
+        <p>
+          Total Cost: ${(subscription.monthlyCost.total / 100).toFixed(2)}
+        </p>
       </div>
     </div>
   );
@@ -252,33 +180,34 @@ function UserCostBreakdown() {
 Set up alerts for storage usage:
 
 ```tsx
-function StorageAlerts() {
-  const [alerts, setAlerts] = useState([]);
-  const { billing } = useBilling(
-    'https://api.astracollab.app',
-    process.env.ASTRACOLLAB_API_KEY
-  );
+'use client';
 
-  const { subscription } = billing;
-  const usagePercentage = (subscription.currentUsageGB / subscription.includedStorageGB) * 100;
+import { useEffect, useState } from 'react';
+
+function StorageAlerts({ subscription }) {
+  const [alerts, setAlerts] = useState([]);
+
+  const capacityGB =
+    subscription.includedStorageGB + subscription.additionalStorageGB;
+  const usagePercentage = capacityGB
+    ? (subscription.currentUsageGB / capacityGB) * 100
+    : 0;
 
   useEffect(() => {
     const newAlerts = [];
-    
-    if (usagePercentage >= 90) {
-      newAlerts.push({
-        type: 'warning',
-        message: 'Storage usage is at 90%. Consider upgrading your plan.'
-      });
-    }
-    
+
     if (usagePercentage >= 100) {
       newAlerts.push({
         type: 'error',
         message: 'Storage limit exceeded. You will be charged for overage.'
       });
+    } else if (usagePercentage >= 90) {
+      newAlerts.push({
+        type: 'warning',
+        message: 'Storage usage is at 90%. Consider upgrading your plan.'
+      });
     }
-    
+
     setAlerts(newAlerts);
   }, [usagePercentage]);
 
@@ -294,200 +223,18 @@ function StorageAlerts() {
 }
 ```
 
-### API Rate Limit Alerts
-
-Monitor API usage:
-
-```tsx
-function APIRateLimitAlerts() {
-  const { billing } = useBilling(
-    'https://api.astracollab.app',
-    process.env.ASTRACOLLAB_API_KEY
-  );
-
-  const { subscription } = billing;
-  const requestsUsed = subscription.apiRequestsUsed || 0;
-  const requestsLimit = subscription.apiRequestsLimit || 10000;
-  const requestsPercentage = (requestsUsed / requestsLimit) * 100;
-
-  return (
-    <div>
-      {requestsPercentage >= 80 && (
-        <div className="alert alert-warning">
-          API usage is at {requestsPercentage.toFixed(1)}%. 
-          Rate limiting may occur soon.
-        </div>
-      )}
-      
-      {requestsPercentage >= 100 && (
-        <div className="alert alert-error">
-          API rate limit exceeded. Requests will be throttled.
-        </div>
-      )}
-    </div>
-  );
-}
-```
-
 ## Plan Management
 
 ### Upgrade Plan
 
-Handle plan upgrades:
+Plan changes, additional storage, and member management are handled from the
+dashboard. The JavaScript SDK exposes read-only billing methods
+(`getBillingInfo` and `getUsageHistory`).
 
-```tsx
-function PlanUpgrade() {
-  const { billing } = useBilling(
-    'https://api.astracollab.app',
-    process.env.ASTRACOLLAB_API_KEY
-  );
+### Invoices
 
-  const handleUpgrade = async (newPlan) => {
-    try {
-      const response = await fetch('/api/billing/upgrade', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${process.env.ASTRACOLLAB_API_KEY}`
-        },
-        body: JSON.stringify({ plan: newPlan })
-      });
-
-      if (response.ok) {
-        console.log('Plan upgraded successfully');
-        // Refresh billing data
-      }
-    } catch (error) {
-      console.error('Failed to upgrade plan:', error);
-    }
-  };
-
-  return (
-    <div>
-      <h3>Upgrade Plan</h3>
-      <div>
-        <button onClick={() => handleUpgrade('studio')}>
-          Upgrade to Studio
-        </button>
-        <button onClick={() => handleUpgrade('production')}>
-          Upgrade to Production
-        </button>
-      </div>
-    </div>
-  );
-}
-```
-
-### Add Users
-
-Manage user count:
-
-```tsx
-function UserManagement() {
-  const [userCount, setUserCount] = useState(1);
-
-  const handleAddUsers = async (count) => {
-    try {
-      const response = await fetch('/api/billing/users', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${process.env.ASTRACOLLAB_API_KEY}`
-        },
-        body: JSON.stringify({ userCount: count })
-      });
-
-      if (response.ok) {
-        console.log('User count updated successfully');
-        setUserCount(count);
-      }
-    } catch (error) {
-      console.error('Failed to update user count:', error);
-    }
-  };
-
-  return (
-    <div>
-      <h3>User Management</h3>
-      <div>
-        <label>Number of Users:</label>
-        <input
-          type="number"
-          min="1"
-          value={userCount}
-          onChange={(e) => setUserCount(parseInt(e.target.value))}
-        />
-        <button onClick={() => handleAddUsers(userCount)}>
-          Update User Count
-        </button>
-      </div>
-    </div>
-  );
-}
-```
-
-## Invoice Management
-
-### View Invoices
-
-Access billing history:
-
-```tsx
-function InvoiceHistory() {
-  const [invoices, setInvoices] = useState([]);
-
-  useEffect(() => {
-    const fetchInvoices = async () => {
-      try {
-        const response = await fetch('/api/billing/invoices', {
-          headers: {
-            'Authorization': `Bearer ${process.env.ASTRACOLLAB_API_KEY}`
-          }
-        });
-
-        if (response.ok) {
-          const data = await response.json();
-          setInvoices(data.invoices);
-        }
-      } catch (error) {
-        console.error('Failed to fetch invoices:', error);
-      }
-    };
-
-    fetchInvoices();
-  }, []);
-
-  return (
-    <div>
-      <h3>Invoice History</h3>
-      <table>
-        <thead>
-          <tr>
-            <th>Date</th>
-            <th>Amount</th>
-            <th>Status</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          {invoices.map((invoice) => (
-            <tr key={invoice.id}>
-              <td>{new Date(invoice.date).toLocaleDateString()}</td>
-              <td>${invoice.amount}</td>
-              <td>{invoice.status}</td>
-              <td>
-                <a href={invoice.downloadUrl} target="_blank" rel="noopener">
-                  Download
-                </a>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-```
+Download invoices and review payment history from the dashboard. Invoices are
+not exposed by the billing API.
 
 ## Best Practices
 
@@ -495,8 +242,8 @@ The billing model is predictable — base cost plus storage overage — which
 makes it manageable if you look at it before it surprises you. These habits
 keep the monthly number boring.
 
-**Monitor usage where the work happens.** Check storage and API usage on a
-cadence that matches your growth rate — weekly for a fast-moving team, monthly
+**Monitor usage where the work happens.** Check storage usage on a cadence
+that matches your growth rate — weekly for a fast-moving team, monthly
 otherwise. A gradual creep that goes unnoticed for three months is how teams
 end up with an overage they didn't budget for. The dashboard and the
 [`getBillingInfo`](#billing-information) endpoint both give you the current
@@ -520,13 +267,13 @@ don't need is the cheapest storage upgrade available.
 
 **Review the statement monthly, line by line.** Billing surprises are cheap to
 catch in month one and expensive in month six. Verify the base plan matches
-what you expect, that overage matches your own usage math, and that user
-counts reflect reality. Remove users who left, and confirm added seats were
+what you expect, that overage matches your own usage math, and that member
+counts reflect reality. Remove members who left, and confirm added seats were
 intentional.
 
-**Keep the user count honest.** Per-user costs multiply quietly: contractors,
-demos, and old accounts all count. An accurate roster isn't just billing
-hygiene — it's also an access-review artifact for security.
+**Keep the member roster honest.** Per-member costs multiply quietly:
+contractors, demos, and old accounts all count. An accurate roster isn't just
+billing hygiene — it's also an access-review artifact for security.
 
 ## Support
 

@@ -138,42 +138,32 @@ import { AstraCollabClient } from '@astracollab/js';
 const client = new AstraCollabClient({ apiKey: 'your-api-key' });
 
 // Delete single file
-await client.files.delete('file_1234567890abcdef');
+await client.deleteFile('file_1234567890abcdef');
 
-// Bulk delete
-await client.files.bulkDelete([
-  'file_1234567890abcdef',
-  'file_0987654321fedcba'
-]);
+// Bulk delete (not wrapped by the JS SDK; call the endpoint directly)
+await fetch('https://api.astracollab.app/v1/files/bulk', {
+  method: 'DELETE',
+  headers: {
+    'Authorization': 'Bearer your-api-key-here',
+    'Content-Type': 'application/json'
+  },
+  body: JSON.stringify({
+    fileIds: ['file_1234567890abcdef', 'file_0987654321fedcba']
+  })
+});
 ```
 
-```typescript Next.js SDK
-import { useDeleteFile } from '@astracollab/nextjs';
+```typescript Next.js Server Action
+'use server';
 
-function FileList({ files }) {
-  const { deleteFile, isDeleting } = useDeleteFile();
+import { AstraCollabClient } from '@astracollab/js';
 
-  const handleDelete = async (fileId) => {
-    if (confirm('Are you sure you want to delete this file?')) {
-      await deleteFile(fileId);
-    }
-  };
+const client = new AstraCollabClient({
+  apiKey: process.env.ASTRACOLLAB_API_KEY!
+});
 
-  return (
-    <div>
-      {files.map(file => (
-        <div key={file.id}>
-          <span>{file.name}</span>
-          <button 
-            onClick={() => handleDelete(file.id)}
-            disabled={isDeleting}
-          >
-            {isDeleting ? 'Deleting...' : 'Delete'}
-          </button>
-        </div>
-      ))}
-    </div>
-  );
+export async function deleteFile(fileId: string) {
+  await client.deleteFile(fileId);
 }
 ```
 
@@ -204,12 +194,7 @@ Some files may be soft-deleted (moved to trash) instead of being permanently del
 
 ### Recovery
 
-Soft-deleted files can be recovered within 30 days:
-
-```javascript
-// Recover a soft-deleted file
-await client.files.recover('file_1234567890abcdef');
-```
+Soft-deleted files can be recovered within 30 days from the dashboard.
 
 ### Storage Impact
 

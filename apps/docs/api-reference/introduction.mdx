@@ -146,8 +146,14 @@ Manage file uploads, downloads, and metadata.
 - `POST /files/upload` - Upload a single file
 - `GET /files/{fileId}` - Get file details
 - `DELETE /files/{fileId}` - Delete a file
-- `POST /files/multipart-upload-start` - Start multipart upload
-- `POST /files/multipart-upload-complete` - Complete multipart upload
+- `POST /files/multipart-upload-start` - Reserve a file and get presigned part URLs
+- `POST /files/multipart-upload-complete` - Complete a multipart upload
+
+<Note>
+  [Multipart uploads](/api-reference/files/multipart) are a three-step flow:
+  start, `PUT` each part directly to its presigned URL, then complete with the
+  part numbers and ETags.
+</Note>
 
 ### Folders
 

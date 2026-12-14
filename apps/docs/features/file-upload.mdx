@@ -36,42 +36,60 @@ function SingleFileUpload() {
 
 ### Multipart Upload
 
-For large files (100MB+), AstraCollab automatically uses multipart uploads:
+For large files (100MB+), use the multipart flow. The API reserves the file,
+returns one presigned URL per chunk, and combines the parts when you complete
+the upload:
 
-1. **Chunking**: Files are split into 15MB chunks
-2. **Parallel Upload**: Chunks are uploaded in parallel for better performance
-3. **Progress Tracking**: Real-time progress for each chunk
-4. **Resume Capability**: Failed uploads can be resumed
+1. **Initialize**: Get `uploadId`, `fileId`, `key`, and `presignedUrls`
+2. **Chunking**: Split the file into 15MB parts
+3. **Direct upload**: `PUT` each part straight to its presigned URL
+4. **Complete**: Send every `partNumber` and its `ETag` to finalize the file
 
-```tsx
-import { useUploadService } from '@astracollab/nextjs';
+```ts
+import { AstraCollabClient } from '@astracollab/js';
 
-function LargeFileUpload() {
-  const config = {
-    baseURL: 'https://api.astracollab.app',
-    apiKey: process.env.ASTRACOLLAB_API_KEY
-  };
+const client = new AstraCollabClient({
+  apiKey: process.env.ASTRACOLLAB_API_KEY
+});
 
-  const uploadService = useUploadService(config);
+async function uploadLargeFile(file: File) {
+  const chunkSize = 15 * 1024 * 1024;
+  const totalChunks = Math.ceil(file.size / chunkSize);
 
-  const handleLargeFile = async (file) => {
-    // The SDK automatically handles multipart uploads for large files
-    const fileId = await uploadService.uploadSingleFile({
-      file,
-      fileName: file.name
-    });
-    
-    console.log('Large file uploaded:', fileId);
-  };
+  const start = await client.startMultipartUpload({
+    fileName: file.name,
+    fileType: file.type,
+    fileSize: file.size,
+    totalChunks
+  });
 
-  return (
-    <input 
-      type="file" 
-      onChange={(e) => handleLargeFile(e.target.files[0])} 
-    />
+  const parts = await Promise.all(
+    start.presignedUrls.map(async ({ url, partNumber }) => {
+      const offset = (partNumber - 1) * chunkSize;
+      const chunk = file.slice(offset, offset + chunkSize);
+
+      const response = await fetch(url, {
+        method: 'PUT',
+        body: chunk,
+        headers: { 'Content-Type': 'application/octet-stream' }
+      });
+
+      return { partNumber, etag: response.headers.get('etag') };
+    })
   );
+
+  await client.completeMultipartUpload({
+    uploadId: start.uploadId,
+    fileId: start.fileId,
+    key: start.key,
+    parts
+  });
 }
 ```
+
+Run this on the server so your API key never reaches the browser. See the
+[Multipart Upload API reference](/api-reference/files/multipart) for full
+request and response details.
 
 ## Progress Tracking
 
@@ -303,27 +321,17 @@ function UploadWithRetry() {
 
 ## Performance Optimization
 
-### Chunk Size Configuration
+### Chunk Size
 
-Adjust chunk size for multipart uploads:
-
-```tsx
-import { UploadService } from '@astracollab/nextjs';
-
-const uploadService = new UploadService('https://api.astracollab.app', 'api-key', {
-  chunkSize: 10 * 1024 * 1024 // 10MB chunks
-});
-```
+The upload service splits large files into 15MB chunks by default (S3 requires
+parts of at least 5MB, except the last one). If you need a different part size,
+call `startMultipartUpload` directly and slice the file yourself.
 
 ### Concurrent Uploads
 
-Control the number of concurrent uploads:
-
-```tsx
-const uploadService = new UploadService('https://api.astracollab.app', 'api-key', {
-  maxConcurrentUploads: 3
-});
-```
+Upload chunks concurrently by sending them to the presigned URLs in parallel.
+For a controlled concurrency limit, use your own `Promise` pool around the
+lower-level multipart flow.
 
 ### Upload Queue
 

@@ -19,21 +19,18 @@ import { AstraCollabClient } from '@astracollab/js';
 const client = new AstraCollabClient({ apiKey: 'your-api-key' });
 
 // Create a project folder structure
-const projectFolder = await client.folders.create({
-  name: 'My Project',
-  description: 'Main project folder'
+const projectFolder = await client.createFolder({
+  name: 'My Project'
 });
 
-const assetsFolder = await client.folders.create({
+const assetsFolder = await client.createFolder({
   name: 'Assets',
-  parentFolderId: projectFolder.id,
-  description: 'Project assets and resources'
+  parentFolderId: projectFolder.id
 });
 
-const imagesFolder = await client.folders.create({
+const imagesFolder = await client.createFolder({
   name: 'Images',
-  parentFolderId: assetsFolder.id,
-  description: 'Project images and graphics'
+  parentFolderId: assetsFolder.id
 });
 ```
 
@@ -41,7 +38,6 @@ const imagesFolder = await client.folders.create({
 
 - **Use descriptive names**: Choose clear, meaningful folder names
 - **Keep hierarchies shallow**: Avoid deeply nested folders (max 10 levels)
-- **Add descriptions**: Use folder descriptions for context
 - **Consistent naming**: Follow a consistent naming convention
 - **Archive old content**: Move inactive projects to archive folders
 
@@ -53,13 +49,9 @@ Upload files directly to organized folders:
 
 ```javascript
 // Upload to a specific folder
-const file = await client.files.upload({
+const fileId = await client.uploadFile({
   file: fileInput.files[0],
-  folderId: imagesFolder.id,
-  metadata: {
-    description: 'Project logo',
-    tags: ['logo', 'branding', 'project']
-  }
+  folderId: imagesFolder.id
 });
 ```
 
@@ -101,11 +93,19 @@ const uploadWithMetadata = async (file, folderId) => {
     }
   };
 
-  return await client.files.upload({
-    file,
-    folderId,
-    metadata
+  // The JS SDK's uploadFile doesn't send metadata; use the API directly.
+  const formData = new FormData();
+  formData.append('file', file);
+  if (folderId) formData.append('folderId', folderId);
+  formData.append('metadata', JSON.stringify(metadata));
+
+  const response = await fetch('https://api.astracollab.app/v1/files/upload', {
+    method: 'POST',
+    headers: { 'Authorization': 'Bearer your-api-key-here' },
+    body: formData
   });
+
+  return (await response.json()).data.file;
 };
 ```
 
@@ -124,17 +124,19 @@ const uploadWithMetadata = async (file, folderId) => {
 Find files using various search criteria:
 
 ```javascript
-// Search by name
-const searchResults = await client.files.list({
-  search: 'logo',
-  folderId: imagesFolder.id
-});
+// The JS SDK lists a folder; filter by name in your app
+const files = await client.listFiles(imagesFolder.id);
+const searchResults = files.filter((file) =>
+  file.name.toLowerCase().includes('logo')
+);
 
-// Search by metadata
-const taggedFiles = await client.files.list({
-  search: 'branding',
-  type: 'image'
-});
+// For server-side search, filter, and sorting, use the API directly
+const params = new URLSearchParams({ search: 'branding', type: 'image' });
+const response = await fetch(
+  `https://api.astracollab.app/v1/files?${params.toString()}`,
+  { headers: { 'Authorization': 'Bearer your-api-key-here' } }
+);
+const taggedFiles = (await response.json()).data;
 ```
 
 ### Advanced Search
@@ -143,17 +145,24 @@ Combine multiple search parameters:
 
 ```javascript
 const advancedSearch = async (criteria) => {
-  const files = await client.files.list({
-    search: criteria.searchTerm,
-    folderId: criteria.folderId,
-    type: criteria.fileType,
+  const params = new URLSearchParams({
     sortBy: criteria.sortBy || 'name',
     sortOrder: criteria.sortOrder || 'asc',
-    page: criteria.page || 1,
-    limit: criteria.limit || 20
+    page: String(criteria.page || 1),
+    limit: String(criteria.limit || 20)
   });
-  
-  return files;
+
+  if (criteria.searchTerm) params.set('search', criteria.searchTerm);
+  if (criteria.folderId) params.set('folderId', criteria.folderId);
+  if (criteria.fileType) params.set('type', criteria.fileType);
+
+  const response = await fetch(
+    `https://api.astracollab.app/v1/files?${params.toString()}`,
+    { headers: { 'Authorization': 'Bearer your-api-key-here' } }
+  );
+  const { data } = await response.json();
+
+  return data;
 };
 
 // Example usage
@@ -170,48 +179,31 @@ const results = await advancedSearch({
 
 ### Moving Files Between Folders
 
-```javascript
-const moveFiles = async (fileIds, targetFolderId) => {
-  const movePromises = fileIds.map(fileId =>
-    client.files.update(fileId, { folderId: targetFolderId })
-  );
-  
-  return await Promise.all(movePromises);
-};
-
-// Example usage
-await moveFiles(
-  ['file_1', 'file_2', 'file_3'],
-  'folder_destination'
-);
-```
+Moving files between folders isn't exposed by the JavaScript SDK. Use the
+dashboard to reorganize files.
 
 ### Bulk File Operations
 
 ```javascript
-const bulkFileOperations = {
-  // Delete multiple files
-  deleteFiles: async (fileIds) => {
-    return await client.files.bulkDelete(fileIds);
-  },
-  
-  // Update metadata for multiple files
-  updateMetadata: async (fileIds, metadata) => {
-    const updatePromises = fileIds.map(fileId =>
-      client.files.update(fileId, { metadata })
-    );
-    return await Promise.all(updatePromises);
-  },
-  
-  // Copy files to another folder
-  copyFiles: async (fileIds, targetFolderId) => {
-    const copyPromises = fileIds.map(fileId =>
-      client.files.copy(fileId, { folderId: targetFolderId })
-    );
-    return await Promise.all(copyPromises);
-  }
+// Bulk delete is not wrapped by the JS SDK
+const deleteFiles = async (fileIds) => {
+  const response = await fetch('https://api.astracollab.app/v1/files/bulk', {
+    method: 'DELETE',
+    headers: {
+      'Authorization': 'Bearer your-api-key-here',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ fileIds })
+  });
+
+  return (await response.json()).data;
 };
+
+await deleteFiles(['file_1', 'file_2', 'file_3']);
 ```
+
+Metadata updates and copies aren't exposed by the JavaScript SDK either; use
+the dashboard for those operations.
 
 ## Storage Optimization
 
@@ -253,25 +245,26 @@ Regular cleanup to optimize storage:
 
 ```javascript
 const storageCleanup = async () => {
-  // Find old files
-  const oldFiles = await client.files.list({
-    sortBy: 'uploadedAt',
-    sortOrder: 'asc'
-  });
-  
-  // Find unused files (not accessed in 90 days)
+  const files = await client.listFiles();
+
+  // Find files uploaded more than 90 days ago
   const cutoffDate = new Date();
   cutoffDate.setDate(cutoffDate.getDate() - 90);
-  
-  const unusedFiles = oldFiles.filter(file => 
-    new Date(file.lastAccessedAt) < cutoffDate
+
+  const oldFiles = files.filter(
+    (file) => new Date(file.uploadedAt) < cutoffDate
   );
-  
-  // Archive or delete unused files
-  if (unusedFiles.length > 0) {
-    await bulkFileOperations.deleteFiles(
-      unusedFiles.map(f => f.id)
-    );
+
+  // Bulk delete (not wrapped by the JS SDK)
+  if (oldFiles.length > 0) {
+    await fetch('https://api.astracollab.app/v1/files/bulk', {
+      method: 'DELETE',
+      headers: {
+        'Authorization': 'Bearer your-api-key-here',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ fileIds: oldFiles.map((file) => file.id) })
+    });
   }
 };
 ```
@@ -280,40 +273,13 @@ const storageCleanup = async () => {
 
 ### Folder Permissions
 
-Manage access to folders and files:
-
-```javascript
-const setFolderPermissions = async (folderId, permissions) => {
-  return await client.folders.update(folderId, {
-    permissions: {
-      read: permissions.read || [],
-      write: permissions.write || [],
-      admin: permissions.admin || []
-    }
-  });
-};
-
-// Example usage
-await setFolderPermissions('folder_123', {
-  read: ['user1@example.com', 'user2@example.com'],
-  write: ['user1@example.com'],
-  admin: ['admin@example.com']
-});
-```
+Folder and file access is managed from the dashboard. The JavaScript SDK
+doesn't expose an ACL or permission endpoint.
 
 ### Sharing Folders
 
-Share folders with external users:
-
-```javascript
-const shareFolder = async (folderId, email, permissions) => {
-  return await client.folders.share(folderId, {
-    email,
-    permissions: permissions || ['read'],
-    expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) // 30 days
-  });
-};
-```
+Create time-limited share links from the dashboard. The JavaScript SDK doesn't
+wrap share-link creation.
 
 ## Monitoring and Analytics
 
@@ -323,26 +289,30 @@ Track storage usage and trends:
 
 ```javascript
 const getStorageAnalytics = async () => {
-  const folders = await client.folders.list();
+  const folders = await client.listFolders();
   const analytics = {
     totalFolders: folders.length,
     totalFiles: 0,
     totalSize: 0,
     byFolder: {}
   };
-  
+
   for (const folder of folders) {
-    const files = await client.files.list({ folderId: folder.id });
-    
+    const files = await client.listFiles(folder.id);
+    const totalSize = files.reduce(
+      (sum, file) => sum + Number(file.size),
+      0
+    );
+
     analytics.byFolder[folder.name] = {
       fileCount: files.length,
-      totalSize: files.reduce((sum, file) => sum + file.size, 0)
+      totalSize
     };
-    
+
     analytics.totalFiles += files.length;
-    analytics.totalSize += analytics.byFolder[folder.name].totalSize;
+    analytics.totalSize += totalSize;
   }
-  
+
   return analytics;
 };
 ```
@@ -353,32 +323,33 @@ Monitor folder and file usage:
 
 ```javascript
 const monitorUsage = async () => {
-  const usage = await client.billing.getUsage({ period: 'month' });
-  
+  const billing = await client.getBillingInfo();
+  const subscription = billing.subscription;
+  const capacityGB =
+    subscription.includedStorageGB + subscription.additionalStorageGB;
+  const percentage = capacityGB
+    ? (subscription.currentUsageGB / capacityGB) * 100
+    : 0;
+
   const alerts = [];
-  
+
   // Check storage limits
-  if (usage.summary.storage.percentage > 80) {
+  if (percentage > 80) {
     alerts.push({
       type: 'warning',
-      message: `Storage usage is at ${usage.summary.storage.percentage}%`
+      message: `Storage usage is at ${percentage.toFixed(1)}%`
     });
   }
-  
+
   // Check for large files
-  const largeFiles = await client.files.list({
-    sortBy: 'size',
-    sortOrder: 'desc',
-    limit: 10
-  });
-  
-  if (largeFiles.some(file => file.size > 100 * 1024 * 1024)) { // 100MB
+  const files = await client.listFiles();
+  if (files.some((file) => Number(file.size) > 100 * 1024 * 1024)) {
     alerts.push({
       type: 'info',
       message: 'Large files detected - consider compression or archiving'
     });
   }
-  
+
   return alerts;
 };
 ```

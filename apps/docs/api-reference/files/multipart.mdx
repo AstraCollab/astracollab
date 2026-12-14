@@ -1,26 +1,29 @@
 ---
 title: 'Multipart Upload'
-description: 'Upload large files using multipart upload for better reliability'
+description: 'Upload large files with presigned URLs for better reliability'
 ---
 
 ## Multipart Upload
 
-Upload large files using multipart upload for better reliability, resumability, and performance. This is recommended for files larger than 100MB.
+Upload large files by splitting them into chunks and sending each chunk directly
+to a presigned URL. Use this flow for files larger than ~100MB, or when you want
+per-chunk retries on unreliable networks.
 
 ### Overview
 
-Multipart upload breaks large files into smaller chunks that are uploaded separately and then combined. This approach provides:
+Multipart upload breaks a large file into smaller parts that are uploaded
+independently and then combined by the API. This approach provides:
 
-- **Resumability**: Resume interrupted uploads
 - **Parallel uploads**: Upload multiple parts simultaneously
 - **Better reliability**: Retry individual parts on failure
 - **Progress tracking**: Monitor upload progress per part
+- **Direct-to-storage**: Parts go straight to storage instead of through the API
 
 ### Process
 
-1. **Initialize**: Start multipart upload and get upload ID
-2. **Upload Parts**: Upload file parts in parallel
-3. **Complete**: Combine all parts into final file
+1. **Initialize**: Reserve the file and get one presigned URL per part
+2. **Upload parts**: `PUT` each chunk directly to its presigned URL
+3. **Complete**: Send the part numbers and ETags so the API can combine the file
 
 ### Initialize Multipart Upload
 
@@ -35,14 +38,20 @@ POST /files/multipart-upload-start
 ```json
 {
   "fileName": "large-video.mp4",
+  "fileType": "video/mp4",
   "fileSize": 1073741824,
-  "folderId": "folder_123",
-  "metadata": {
-    "description": "Large video file",
-    "tags": ["video", "large"]
-  }
+  "totalChunks": 20,
+  "folderId": "folder_123"
 }
 ```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `fileName` | string | Yes | Original file name |
+| `fileType` | string | Yes | MIME type of the file |
+| `fileSize` | number | Yes | Total file size in bytes |
+| `totalChunks` | number | Yes | Number of chunks you will upload |
+| `folderId` | string | No | Folder to place the file in |
 
 #### Response
 
@@ -52,35 +61,29 @@ POST /files/multipart-upload-start
   "data": {
     "uploadId": "upload_1234567890abcdef",
     "fileId": "file_1234567890abcdef",
-    "parts": [
+    "key": "org_123/uploads/large-video.mp4",
+    "presignedUrls": [
       {
         "partNumber": 1,
-        "uploadUrl": "https://storage.astracollab.app/upload/part1?token=...",
-        "size": 52428800
+        "url": "https://storage.astracollab.app/upload/part1?token=..."
       },
       {
         "partNumber": 2,
-        "uploadUrl": "https://storage.astracollab.app/upload/part2?token=...",
-        "size": 52428800
+        "url": "https://storage.astracollab.app/upload/part2?token=..."
       }
-    ],
-    "totalParts": 20,
-    "partSize": 52428800
+    ]
   }
 }
 ```
 
-### Upload Part
+Keep `uploadId`, `fileId`, and `key` — all three are required to complete the
+upload. The file is reserved in `pending` state until you call the complete
+endpoint.
 
-#### Endpoint
+### Upload Parts
 
-```
-PUT /files/multipart-upload-part
-```
-
-#### Request Body
-
-Send the file part directly to the provided upload URL:
+`PUT` each chunk directly to its `presignedUrls[].url`. Do not send chunks to
+the AstraCollab API.
 
 ```bash
 curl -X PUT "https://storage.astracollab.app/upload/part1?token=..." \
@@ -88,18 +91,25 @@ curl -X PUT "https://storage.astracollab.app/upload/part1?token=..." \
   --data-binary @part1.bin
 ```
 
-#### Response
+Parts can be uploaded concurrently and in any order. Each successful response
+includes an `ETag` header; record it alongside the part number:
 
-```json
-{
-  "success": true,
-  "data": {
-    "partNumber": 1,
-    "etag": "etag1234567890abcdef",
-    "size": 52428800
-  }
-}
+```javascript
+const response = await fetch(presignedUrl, {
+  method: 'PUT',
+  body: chunk,
+  headers: { 'Content-Type': 'application/octet-stream' }
+});
+
+const etag = response.headers.get('etag');
 ```
+
+<Note>
+  Presigned URLs are time-limited. If an upload is abandoned mid-way, the
+  reserved file stays `pending` until it is completed or cleaned up. Keep the
+  `partNumber → etag` mapping from every successful `PUT`; the complete call
+  requires all of them.
+</Note>
 
 ### Complete Multipart Upload
 
@@ -115,18 +125,26 @@ POST /files/multipart-upload-complete
 {
   "uploadId": "upload_1234567890abcdef",
   "fileId": "file_1234567890abcdef",
+  "key": "org_123/uploads/large-video.mp4",
   "parts": [
     {
       "partNumber": 1,
-      "etag": "etag1234567890abcdef"
+      "etag": "\"etag1234567890abcdef\""
     },
     {
       "partNumber": 2,
-      "etag": "etag0987654321fedcba"
+      "etag": "\"etag0987654321fedcba\""
     }
   ]
 }
 ```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `uploadId` | string | Yes | Upload ID from the start response |
+| `fileId` | string | Yes | File ID from the start response |
+| `key` | string | Yes | Storage key from the start response |
+| `parts` | array | Yes | Every `{ partNumber, etag }` from the chunk uploads |
 
 #### Response
 
@@ -137,35 +155,13 @@ POST /files/multipart-upload-complete
     "file": {
       "id": "file_1234567890abcdef",
       "name": "large-video.mp4",
-      "size": 1073741824,
+      "size": "1073741824",
       "type": "video/mp4",
-      "url": "https://storage.astracollab.app/files/file_1234567890abcdef",
       "folderId": "folder_123",
       "uploadedAt": "2024-01-15T10:30:00Z",
-      "updatedAt": "2024-01-15T10:30:00Z",
-      "metadata": {
-        "description": "Large video file",
-        "tags": ["video", "large"]
-      }
+      "key": "files/file_1234567890abcdef/large-video.mp4"
     }
   }
-}
-```
-
-### Abort Multipart Upload
-
-#### Endpoint
-
-```
-DELETE /files/multipart-upload-abort
-```
-
-#### Request Body
-
-```json
-{
-  "uploadId": "upload_1234567890abcdef",
-  "fileId": "file_1234567890abcdef"
 }
 ```
 
@@ -173,7 +169,10 @@ DELETE /files/multipart-upload-abort
 
 ```javascript
 const multipartUpload = async (file) => {
-  // 1. Initialize upload
+  const chunkSize = 15 * 1024 * 1024;
+  const totalChunks = Math.ceil(file.size / chunkSize);
+
+  // 1. Reserve the file and get presigned URLs
   const initResponse = await fetch('/api/files/multipart-upload-start', {
     method: 'POST',
     headers: {
@@ -182,46 +181,45 @@ const multipartUpload = async (file) => {
     },
     body: JSON.stringify({
       fileName: file.name,
+      fileType: file.type,
       fileSize: file.size,
+      totalChunks,
       folderId: 'folder_123'
     })
   });
-  
-  const { uploadId, fileId, parts } = await initResponse.json();
-  
-  // 2. Upload parts in parallel
-  const uploadPromises = parts.map(async (part, index) => {
-    const start = index * part.size;
-    const end = Math.min(start + part.size, file.size);
-    const chunk = file.slice(start, end);
-    
-    const response = await fetch(part.uploadUrl, {
-      method: 'PUT',
-      body: chunk
-    });
-    
-    return response.json();
-  });
-  
-  const uploadedParts = await Promise.all(uploadPromises);
-  
-  // 3. Complete upload
+
+  const { data: start } = await initResponse.json();
+  const { uploadId, fileId, key, presignedUrls } = start;
+
+  // 2. Upload each chunk directly to its presigned URL
+  const parts = await Promise.all(
+    presignedUrls.map(async ({ url, partNumber }) => {
+      const offset = (partNumber - 1) * chunkSize;
+      const chunk = file.slice(offset, offset + chunkSize);
+
+      const response = await fetch(url, {
+        method: 'PUT',
+        body: chunk,
+        headers: { 'Content-Type': 'application/octet-stream' }
+      });
+
+      return {
+        partNumber,
+        etag: response.headers.get('etag')
+      };
+    })
+  );
+
+  // 3. Complete the upload
   const completeResponse = await fetch('/api/files/multipart-upload-complete', {
     method: 'POST',
     headers: {
       'Authorization': 'Bearer your-api-key-here',
       'Content-Type': 'application/json'
     },
-    body: JSON.stringify({
-      uploadId,
-      fileId,
-      parts: uploadedParts.map(part => ({
-        partNumber: part.partNumber,
-        etag: part.etag
-      }))
-    })
+    body: JSON.stringify({ uploadId, fileId, key, parts })
   });
-  
+
   return completeResponse.json();
 };
 ```
@@ -260,56 +258,61 @@ const multipartUpload = async (file) => {
 }
 ```
 
-### SDK Examples
+### SDK Example
 
-<CodeGroup>
-
-```javascript JavaScript SDK
+```javascript
 import { AstraCollabClient } from '@astracollab/js';
 
 const client = new AstraCollabClient({ apiKey: 'your-api-key' });
 
-const file = await client.files.multipartUpload({
-  file: largeFile,
-  folderId: 'folder_123',
-  onProgress: (progress) => {
-    console.log(`Upload progress: ${progress}%`);
-  }
+const chunkSize = 15 * 1024 * 1024;
+const totalChunks = Math.ceil(file.size / chunkSize);
+
+const start = await client.startMultipartUpload({
+  fileName: file.name,
+  fileType: file.type,
+  fileSize: file.size,
+  totalChunks,
+  folderId: 'folder_123'
+});
+
+const parts = await Promise.all(
+  start.presignedUrls.map(async ({ url, partNumber }) => {
+    const offset = (partNumber - 1) * chunkSize;
+    const chunk = file.slice(offset, offset + chunkSize);
+
+    const response = await fetch(url, {
+      method: 'PUT',
+      body: chunk,
+      headers: { 'Content-Type': 'application/octet-stream' }
+    });
+
+    return {
+      partNumber,
+      etag: response.headers.get('etag')
+    };
+  })
+);
+
+await client.completeMultipartUpload({
+  uploadId: start.uploadId,
+  fileId: start.fileId,
+  key: start.key,
+  parts
 });
 ```
 
-```typescript Next.js SDK
-import { useMultipartUpload } from '@astracollab/nextjs';
-
-function LargeFileUpload() {
-  const { upload, isUploading, progress } = useMultipartUpload();
-
-  const handleUpload = async (file) => {
-    const result = await upload({
-      file,
-      folderId: 'folder_123',
-      onProgress: (progress) => {
-        console.log(`Upload progress: ${progress}%`);
-      }
-    });
-  };
-
-  return (
-    <div>
-      <input type="file" onChange={(e) => handleUpload(e.target.files[0])} />
-      {isUploading && <div>Uploading... {progress}%</div>}
-    </div>
-  );
-}
-```
-
-</CodeGroup>
+<Note>
+  For managed uploads in a Next.js app, use `useUploadService` from
+  `@astracollab/nextjs`. For explicit chunk control, use `AstraCollabClient`
+  from `@astracollab/js` as shown above.
+</Note>
 
 ### Best Practices
 
-- **Part Size**: Use 50MB parts for optimal performance
+- **Part Size**: Use 15MB parts; keep every part at least 5MB except the last
 - **Parallel Uploads**: Upload multiple parts simultaneously
-- **Retry Logic**: Implement retry logic for failed parts
+- **Retry Logic**: Retry individual failed parts rather than the whole file
 - **Progress Tracking**: Track progress per part and overall
-- **Cleanup**: Abort uploads that are no longer needed
-- **Validation**: Verify file integrity after completion
+- **ETags**: Persist the `partNumber → etag` mapping until the upload completes
+- **Cleanup**: Complete uploads promptly so reserved `pending` files don't linger

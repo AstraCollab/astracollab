@@ -198,49 +198,35 @@ import { AstraCollabClient } from '@astracollab/js';
 
 const client = new AstraCollabClient({ apiKey: 'your-api-key' });
 
-const billing = await client.billing.get();
+const billing = await client.getBillingInfo();
 
-console.log('Current plan:', billing.plan.name);
-console.log('Storage used:', billing.usage.currentPeriod.storage.used);
-console.log('Next billing:', billing.billing.nextBillingDate);
+console.log('Current plan:', billing.subscription.plan);
+console.log('Storage used (GB):', billing.subscription.currentUsageGB);
+console.log('Monthly total (cents):', billing.subscription.monthlyCost.total);
 ```
 
-```typescript Next.js SDK
-import { useBilling } from '@astracollab/nextjs';
+```typescript Next.js Server Component
+import { AstraCollabClient } from '@astracollab/js';
 
-function BillingDashboard() {
-  const { billing, isLoading, error } = useBilling();
+const client = new AstraCollabClient({
+  apiKey: process.env.ASTRACOLLAB_API_KEY!
+});
 
-  if (isLoading) return <div>Loading billing information...</div>;
-  if (error) return <div>Error: {error.message}</div>;
-
-  const formatBytes = (bytes) => {
-    const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
-    if (bytes === 0) return '0 Bytes';
-    const i = Math.floor(Math.log(bytes) / Math.log(1024));
-    return Math.round(bytes / Math.pow(1024, i) * 100) / 100 + ' ' + sizes[i];
-  };
+export default async function BillingDashboard() {
+  const { subscription, usageHistory } = await client.getBillingInfo();
+  const capacityGB =
+    subscription.includedStorageGB + subscription.additionalStorageGB;
 
   return (
     <div>
       <h2>Billing Overview</h2>
-      <div>
-        <h3>Current Plan: {billing.plan.name}</h3>
-        <p>Price: ${billing.plan.price}/{billing.plan.billingCycle}</p>
-      </div>
-      
-      <div>
-        <h3>Usage</h3>
-        <p>Storage: {formatBytes(billing.usage.currentPeriod.storage.used)} / {formatBytes(billing.limits.storage.limit)}</p>
-        <p>Requests: {billing.usage.currentPeriod.requests.used} / {billing.limits.requests.limit} per hour</p>
-        <p>Files: {billing.usage.currentPeriod.files.count} / {billing.usage.currentPeriod.files.limit}</p>
-      </div>
-      
-      <div>
-        <h3>Next Billing</h3>
-        <p>Date: {new Date(billing.billing.nextBillingDate).toLocaleDateString()}</p>
-        <p>Balance: ${billing.billing.currentBalance}</p>
-      </div>
+      <p>Plan: {subscription.plan} ({subscription.status})</p>
+      <p>Storage: {subscription.currentUsageGB} GB / {capacityGB} GB</p>
+      <p>Files: {subscription.filesCount}</p>
+      <p>
+        Monthly total: ${(subscription.monthlyCost.total / 100).toFixed(2)}
+      </p>
+      <p>Periods tracked: {usageHistory.length}</p>
     </div>
   );
 }
@@ -255,30 +241,24 @@ Monitor usage to avoid hitting limits:
 ```javascript
 const checkUsageAlerts = (billing) => {
   const alerts = [];
-  
-  // Storage usage alerts
-  const storagePercentage = billing.usage.currentPeriod.storage.percentage;
+  const sub = billing.subscription;
+  const capacityGB = sub.includedStorageGB + sub.additionalStorageGB;
+  const storagePercentage = capacityGB
+    ? (sub.currentUsageGB / capacityGB) * 100
+    : 0;
+
   if (storagePercentage > 90) {
     alerts.push({
       type: 'warning',
-      message: `Storage usage is at ${storagePercentage}%`
+      message: `Storage usage is at ${storagePercentage.toFixed(1)}%`
     });
   } else if (storagePercentage > 80) {
     alerts.push({
       type: 'info',
-      message: `Storage usage is at ${storagePercentage}%`
+      message: `Storage usage is at ${storagePercentage.toFixed(1)}%`
     });
   }
-  
-  // Request usage alerts
-  const requestPercentage = billing.usage.currentPeriod.requests.percentage;
-  if (requestPercentage > 90) {
-    alerts.push({
-      type: 'warning',
-      message: `Request usage is at ${requestPercentage}%`
-    });
-  }
-  
+
   return alerts;
 };
 ```
@@ -288,18 +268,20 @@ const checkUsageAlerts = (billing) => {
 Compare current plan with others:
 
 ```javascript
-const comparePlans = (currentPlan) => {
+const comparePlans = (billing) => {
   const plans = [
     { id: 'free', name: 'Free', price: 0, storage: 1073741824 },
     { id: 'creator', name: 'Creator', price: 9.99, storage: 10737418240 },
     { id: 'studio', name: 'Studio', price: 29.99, storage: 107374182400 },
     { id: 'production', name: 'Production', price: 99.99, storage: 1099511627776 }
   ];
-  
+  const currentPlanId = billing.subscription.plan.toLowerCase();
+  const currentPrice = billing.subscription.monthlyCost.total / 100;
+
   return plans.map(plan => ({
     ...plan,
-    isCurrent: plan.id === currentPlan.id,
-    upgradeCost: plan.price - currentPlan.price
+    isCurrent: plan.id === currentPlanId,
+    upgradeCost: plan.price - currentPrice
   }));
 };
 ```
@@ -311,16 +293,20 @@ Analyze usage patterns for cost optimization:
 ```javascript
 const analyzeCostOptimization = (billing) => {
   const recommendations = [];
-  
+  const sub = billing.subscription;
+  const capacityGB = sub.includedStorageGB + sub.additionalStorageGB;
+  const storageUtilization = capacityGB
+    ? (sub.currentUsageGB / capacityGB) * 100
+    : 0;
+
   // Check if current plan is overkill
-  const storageUtilization = billing.usage.currentPeriod.storage.percentage;
   if (storageUtilization < 20) {
     recommendations.push({
       type: 'downgrade',
       message: 'Consider downgrading to a lower plan - you\'re only using 20% of storage'
     });
   }
-  
+
   // Check if approaching limits
   if (storageUtilization > 80) {
     recommendations.push({
@@ -328,7 +314,7 @@ const analyzeCostOptimization = (billing) => {
       message: 'Consider upgrading to avoid hitting storage limits'
     });
   }
-  
+
   return recommendations;
 };
 ```

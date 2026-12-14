@@ -39,21 +39,13 @@ curl -X GET "https://api.astracollab.app/v1/files/file_1234567890abcdef" \
 {
   "success": true,
   "data": {
-    "file": {
-      "id": "file_1234567890abcdef",
-      "name": "example.jpg",
-      "size": 1024000,
-      "type": "image/jpeg",
-      "url": "https://storage.astracollab.app/files/file_1234567890abcdef",
-      "downloadUrl": "https://storage.astracollab.app/files/file_1234567890abcdef?download=true&expires=3600",
-      "folderId": "folder_123",
-      "uploadedAt": "2024-01-15T10:30:00Z",
-      "updatedAt": "2024-01-15T10:30:00Z",
-      "metadata": {
-        "width": 1920,
-        "height": 1080
-      }
-    }
+    "id": "file_1234567890abcdef",
+    "name": "example.jpg",
+    "size": "1024000",
+    "type": "image/jpeg",
+    "folderId": "folder_123",
+    "uploadedAt": "2024-01-15T10:30:00Z",
+    "key": "files/file_1234567890abcdef/example.jpg"
   }
 }
 ```
@@ -132,38 +124,23 @@ import { AstraCollabClient } from '@astracollab/js';
 const client = new AstraCollabClient({ apiKey: 'your-api-key' });
 
 // Get file metadata
-const file = await client.files.get('file_1234567890abcdef');
+const file = await client.getFile('file_1234567890abcdef');
 
-// Download file
-const blob = await client.files.download('file_1234567890abcdef');
-
-// Get presigned URL
-const url = await client.files.getDownloadUrl('file_1234567890abcdef', {
-  expires: 3600
-});
+// Download file contents
+const buffer = await client.downloadFile('file_1234567890abcdef');
 ```
 
-```typescript Next.js SDK
-import { useFile } from '@astracollab/nextjs';
+```typescript Next.js Server Action
+'use server';
 
-function FileViewer({ fileId }) {
-  const { file, isLoading, error } = useFile(fileId);
+import { AstraCollabClient } from '@astracollab/js';
 
-  const handleDownload = async () => {
-    const url = await file.downloadUrl();
-    window.open(url, '_blank');
-  };
+const client = new AstraCollabClient({
+  apiKey: process.env.ASTRACOLLAB_API_KEY!
+});
 
-  if (isLoading) return <div>Loading...</div>;
-  if (error) return <div>Error: {error.message}</div>;
-
-  return (
-    <div>
-      <h3>{file.name}</h3>
-      <p>Size: {file.size} bytes</p>
-      <button onClick={handleDownload}>Download</button>
-    </div>
-  );
+export async function getFile(fileId: string) {
+  return client.getFile(fileId);
 }
 ```
 

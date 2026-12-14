@@ -22,6 +22,7 @@ import {
 	MAX_CONCURRENT_CHUNKS,
 	MAX_S3_CHUNKS,
 	MIN_S3_PART_SIZE_MB,
+	MULTIPART_THRESHOLD_BYTES,
 	PROGRESS_UPDATE_INTERVAL,
 	PROGRESS_UPDATE_THRESHOLD,
 	WORKER_CLEANUP_INTERVAL,
@@ -53,6 +54,11 @@ export class UploadService {
 	private _completedChunks: Map<string, Set<number>> = new Map();
 	private _totalChunks: Map<string, number> = new Map();
 	private _chunkSizes: Map<string, Map<number, number>> = new Map();
+	private _multipartMeta: Map<
+		string,
+		{ uploadId: string; key: string; fileId: string }
+	> = new Map();
+	private _chunkEtags: Map<string, Map<number, string>> = new Map();
 
 	constructor(baseURL: string, apiKey?: string) {
 		this.axiosInstance = axios.create({
@@ -151,7 +157,8 @@ export class UploadService {
                 try {
                     const xhr = new XMLHttpRequest();
                     xhr.open('PUT', presignedUrl);
-                    
+                    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
                     xhr.onload = function() {
                         if (xhr.status === 200) {
                             const etag = xhr.getResponseHeader('ETag');
@@ -336,7 +343,27 @@ export class UploadService {
 		completedChunks.add(partNumber);
 		this._completedChunks.set(fileId, completedChunks);
 
+		const chunkEtags = this._chunkEtags.get(fileId) || new Map();
+		chunkEtags.set(partNumber, etag);
+		this._chunkEtags.set(fileId, chunkEtags);
+
 		const totalChunks = this._totalChunks.get(fileId) || 0;
+		const current = this._currentUploadProgress.get(fileId);
+		if (current && totalChunks > 0) {
+			const progressPercentage = Math.round(
+				(completedChunks.size / totalChunks) * 100,
+			);
+			this._currentUploadProgress.set(fileId, {
+				...current,
+				progressPercentage,
+				uploadedBytes: Math.round(
+					(current.totalBytes * progressPercentage) / 100,
+				),
+				status: "uploading",
+			});
+			this._notifyProgressListeners();
+		}
+
 		if (completedChunks.size === totalChunks) {
 			this._completeMultipartUpload(fileId);
 		}
@@ -358,16 +385,25 @@ export class UploadService {
 			const completedChunks = this._completedChunks.get(fileId);
 			if (!completedChunks) return;
 
-			const uploadPromises = Array.from(completedChunks).map((partNumber) => ({
+			const meta = this._multipartMeta.get(fileId);
+			if (!meta) {
+				throw new Error(`Missing multipart metadata for file ${fileId}`);
+			}
+
+			const chunkEtags = this._chunkEtags.get(fileId) || new Map();
+			const parts = Array.from(completedChunks).map((partNumber) => ({
 				partNumber,
-				etag: `"etag-${partNumber}"`, // In real implementation, this would be the actual ETag
+				etag: chunkEtags.get(partNumber) || "",
 			}));
 
 			await this.axiosInstance.post("/api/v1/files/multipart-upload-complete", {
-				key: fileId,
-				uploadPromises,
+				uploadId: meta.uploadId,
+				fileId: meta.fileId,
+				key: meta.key,
+				parts,
 			});
 
+			this._cleanupMultipartState(fileId);
 			this._handleStatusUpdate(fileId, "completed");
 		} catch (error) {
 			this._handleError(
@@ -375,6 +411,14 @@ export class UploadService {
 				error instanceof Error ? error.message : "Failed to complete upload",
 			);
 		}
+	}
+
+	private _cleanupMultipartState(fileId: string): void {
+		this._multipartMeta.delete(fileId);
+		this._chunkEtags.delete(fileId);
+		this._completedChunks.delete(fileId);
+		this._totalChunks.delete(fileId);
+		this._chunkSizes.delete(fileId);
 	}
 
 	private _notifyProgressListeners(): void {
@@ -403,9 +447,98 @@ export class UploadService {
 		});
 	}
 
+	public async startMultipartUpload(
+		payload: StartMultipartUploadPayload,
+	): Promise<StartMultipartUploadResponse> {
+		const response =
+			await this.axiosInstance.post<StartMultipartUploadResponse>(
+				"/api/v1/files/multipart-upload-start",
+				payload,
+			);
+
+		const data = response.data;
+		this._multipartMeta.set(data.fileId, {
+			uploadId: data.uploadId,
+			key: data.key,
+			fileId: data.fileId,
+		});
+
+		return data;
+	}
+
+	public async uploadLargeFile(
+		options: SingleFileUploadOptions,
+	): Promise<string> {
+		const { file, fileName, folderId, orgId } = options;
+		const clientFileId = uuidv4();
+
+		this.updateProgress(clientFileId, {
+			fileId: clientFileId,
+			fileName: fileName || file.name,
+			totalBytes: file.size,
+			uploadedBytes: 0,
+			progressPercentage: 0,
+			status: "uploading",
+			error: undefined,
+		});
+
+		try {
+			const chunkSize = DEFAULT_CHUNK_SIZE_MB * 1024 * 1024;
+			const totalChunks = Math.ceil(file.size / chunkSize);
+
+			const start = await this.startMultipartUpload({
+				fileName: fileName || file.name,
+				fileType: file.type,
+				fileSize: file.size,
+				totalChunks,
+				folderId,
+				orgId,
+			});
+
+			const fileId = start.fileId;
+			const progressEntry = this._currentUploadProgress.get(clientFileId);
+			if (progressEntry) {
+				this._currentUploadProgress.delete(clientFileId);
+				this._currentUploadProgress.set(fileId, {
+					...progressEntry,
+					fileId,
+				});
+			}
+
+			this._totalChunks.set(fileId, totalChunks);
+			this._completedChunks.set(fileId, new Set());
+			this._chunkEtags.set(fileId, new Map());
+
+			const worker = this._createSharedWorker();
+			for (const { url, partNumber } of start.presignedUrls) {
+				const offset = (partNumber - 1) * chunkSize;
+				const chunk = file.slice(offset, offset + chunkSize);
+				worker.postMessage({
+					type: "upload-chunk",
+					chunk,
+					presignedUrl: url,
+					partNumber,
+					fileId,
+				});
+			}
+
+			return fileId;
+		} catch (error) {
+			this._handleError(
+				clientFileId,
+				error instanceof Error ? error.message : "Upload failed",
+			);
+			throw error;
+		}
+	}
+
 	public async uploadSingleFile(
 		options: SingleFileUploadOptions,
 	): Promise<string> {
+		if (options.file.size > MULTIPART_THRESHOLD_BYTES) {
+			return this.uploadLargeFile(options);
+		}
+
 		const { file, fileName, folderId, orgId, onProgress } = options;
 		const clientFileId = uuidv4();
 
@@ -465,28 +598,49 @@ export class UploadService {
 	}
 
 	public async uploadMultipleFiles(config: UploadBatchConfig): Promise<void> {
-		const { files, onProgress, onError, onSuccess } = config;
+		const { files, onError, onSuccess } = config;
 		const results: { fileId: string; fileName: string }[] = [];
+		const maxConcurrentFiles = Math.max(1, config.maxConcurrentFiles ?? 3);
+		const retryAttempts = Math.max(0, config.retryAttempts ?? 2);
+		let nextIndex = 0;
 
-		for (const fileToUpload of files) {
-			try {
-				const fileId = await this.uploadSingleFile({
-					file: fileToUpload.file,
-					fileName: fileToUpload.name,
-					folderId: config.folderId,
-					orgId: config.orgId,
-				});
+		const uploadNext = async (): Promise<void> => {
+			while (nextIndex < files.length) {
+				const fileToUpload = files[nextIndex++];
+				let attempt = 0;
 
-				results.push({
-					fileId,
-					fileName: fileToUpload.name,
-				});
-			} catch (error) {
-				const errorMsg =
-					error instanceof Error ? error.message : "Upload failed";
-				onError?.(errorMsg, fileToUpload.id);
+				while (true) {
+					try {
+						const fileId = await this.uploadSingleFile({
+							file: fileToUpload.file,
+							fileName: fileToUpload.name,
+							folderId: config.folderId,
+							orgId: config.orgId,
+						});
+
+						results.push({
+							fileId,
+							fileName: fileToUpload.name,
+						});
+						break;
+					} catch (error) {
+						if (attempt >= retryAttempts) {
+							const errorMsg =
+								error instanceof Error ? error.message : "Upload failed";
+							onError?.(errorMsg, fileToUpload.id);
+							break;
+						}
+						attempt++;
+					}
+				}
 			}
-		}
+		};
+
+		const workers = Array.from(
+			{ length: Math.min(maxConcurrentFiles, files.length) },
+			() => uploadNext(),
+		);
+		await Promise.all(workers);
 
 		if (results.length > 0) {
 			onSuccess?.(results);

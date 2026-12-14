@@ -42,22 +42,51 @@ curl -X POST "https://api.astracollab.app/v1/files/upload" \
     "file": {
       "id": "file_1234567890abcdef",
       "name": "example.jpg",
-      "size": 1024000,
+      "size": "1024000",
       "type": "image/jpeg",
-      "url": "https://storage.astracollab.app/files/file_1234567890abcdef",
       "folderId": "folder_123",
       "uploadedAt": "2024-01-15T10:30:00Z",
-      "updatedAt": "2024-01-15T10:30:00Z",
-      "metadata": {
-        "description": "My photo",
-        "tags": ["photo", "personal"],
-        "width": 1920,
-        "height": 1080
-      }
+      "key": "files/file_1234567890abcdef/example.jpg"
     }
   }
 }
 ```
+
+### Presigned Upload
+
+Browser and Next.js clients can upload directly to storage instead of posting
+the file through the API:
+
+1. `GET /files/upload?fileName=example.jpg&fileType=image/jpeg&fileSize=1024000`
+   returns `{ fileId, presignedUrl }`.
+2. `PUT` the file to `presignedUrl`.
+3. The reserved file leaves the `pending` state once the upload completes.
+
+```javascript
+const params = new URLSearchParams({
+  fileName: file.name,
+  fileType: file.type,
+  fileSize: file.size.toString()
+});
+if (folderId) params.append('folderId', folderId);
+
+const { presignedUrl } = await fetch(
+  `https://api.astracollab.app/v1/files/upload?${params.toString()}`,
+  { headers: { 'Authorization': 'Bearer your-api-key-here' } }
+).then((res) => res.json());
+
+await fetch(presignedUrl, {
+  method: 'PUT',
+  body: file,
+  headers: { 'Content-Type': file.type }
+});
+```
+
+<Note>
+  The JavaScript SDK's `uploadFile` posts the file as `multipart/form-data` to
+  `POST /files/upload`. The Next.js SDK's `uploadSingleFile` uses the presigned
+  flow above.
+</Note>
 
 ### File Size Limits
 
@@ -162,36 +191,39 @@ import { AstraCollabClient } from '@astracollab/js';
 
 const client = new AstraCollabClient({ apiKey: 'your-api-key' });
 
-const file = await client.files.upload({
+const fileId = await client.uploadFile({
   file: fileInput.files[0],
-  folderId: 'folder_123',
-  metadata: {
-    description: 'My photo',
-    tags: ['photo', 'personal']
-  }
+  fileName: fileInput.files[0].name,
+  folderId: 'folder_123'
 });
 ```
 
 ```typescript Next.js SDK
-import { useUpload } from '@astracollab/nextjs';
+'use client';
+
+import { useUploadService, useUpload } from '@astracollab/nextjs';
 
 function UploadComponent() {
-  const { upload, isUploading, progress } = useUpload();
+  const uploadService = useUploadService({
+    baseURL: 'https://api.astracollab.app',
+    apiKey: process.env.NEXT_PUBLIC_ASTRACOLLAB_API_KEY
+  });
+  const { uploadFiles, uploadProgress, isUploading } = useUpload(uploadService);
 
-  const handleUpload = async (file) => {
-    const result = await upload({
-      file,
-      folderId: 'folder_123',
-      metadata: {
-        description: 'My photo'
-      }
-    });
+  const handleUpload = (event) => {
+    const files = Array.from(event.target.files ?? []);
+    if (files.length) uploadFiles(files);
   };
 
   return (
     <div>
-      <input type="file" onChange={(e) => handleUpload(e.target.files[0])} />
-      {isUploading && <div>Uploading... {progress}%</div>}
+      <input type="file" onChange={handleUpload} />
+      {isUploading && <div>Uploading...</div>}
+      {[...uploadProgress.values()].map((progress) => (
+        <div key={progress.fileId}>
+          {progress.fileName}: {progress.progressPercentage}%
+        </div>
+      ))}
     </div>
   );
 }

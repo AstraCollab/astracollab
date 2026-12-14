@@ -23,13 +23,6 @@ DELETE /folders/{folderId}
 |-----------|------|----------|-------------|
 | `folderId` | string | Yes | The ID of the folder to delete |
 
-### Query Parameters
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `force` | boolean | No | Force deletion even if folder contains files (default: false) |
-| `recursive` | boolean | No | Delete subfolders recursively (default: true) |
-
 ### Example Request
 
 ```bash
@@ -45,9 +38,6 @@ curl -X DELETE "https://api.astracollab.app/v1/folders/folder_1234567890abcdef" 
   "data": {
     "message": "Folder deleted successfully",
     "folderId": "folder_1234567890abcdef",
-    "deletedFiles": 15,
-    "deletedSubfolders": 3,
-    "freedSpace": 52428800,
     "deletedAt": "2024-01-15T10:30:00Z"
   }
 }
@@ -110,24 +100,6 @@ curl -X DELETE "https://api.astracollab.app/v1/folders/folder_1234567890abcdef" 
 }
 ```
 
-### Force Delete
-
-To delete a folder that contains files, use the `force` parameter:
-
-```bash
-curl -X DELETE "https://api.astracollab.app/v1/folders/folder_1234567890abcdef?force=true" \
-  -H "Authorization: Bearer your-api-key-here"
-```
-
-### Non-Recursive Delete
-
-To delete only the folder (not its contents), use `recursive=false`:
-
-```bash
-curl -X DELETE "https://api.astracollab.app/v1/folders/folder_1234567890abcdef?recursive=false" \
-  -H "Authorization: Bearer your-api-key-here"
-```
-
 ### Bulk Delete
 
 To delete multiple folders at once:
@@ -146,9 +118,7 @@ DELETE /folders/bulk
     "folder_1234567890abcdef",
     "folder_0987654321fedcba",
     "folder_abcdef1234567890"
-  ],
-  "force": true,
-  "recursive": true
+  ]
 }
 ```
 
@@ -159,27 +129,15 @@ DELETE /folders/bulk
   "success": true,
   "data": {
     "deleted": [
-      {
-        "folderId": "folder_1234567890abcdef",
-        "deletedFiles": 15,
-        "deletedSubfolders": 3,
-        "freedSpace": 52428800
-      },
-      {
-        "folderId": "folder_0987654321fedcba",
-        "deletedFiles": 8,
-        "deletedSubfolders": 1,
-        "freedSpace": 20971520
-      }
+      "folder_1234567890abcdef",
+      "folder_0987654321fedcba"
     ],
     "failed": [
       {
         "folderId": "folder_abcdef1234567890",
         "reason": "Folder not found"
       }
-    ],
-    "totalFreedSpace": 73400320,
-    "deletedAt": "2024-01-15T10:30:00Z"
+    ]
   }
 }
 ```
@@ -199,57 +157,32 @@ import { AstraCollabClient } from '@astracollab/js';
 const client = new AstraCollabClient({ apiKey: 'your-api-key' });
 
 // Delete single folder
-await client.folders.delete('folder_1234567890abcdef');
+await client.deleteFolder('folder_1234567890abcdef');
 
-// Force delete folder with contents
-await client.folders.delete('folder_1234567890abcdef', {
-  force: true,
-  recursive: true
-});
-
-// Bulk delete
-await client.folders.bulkDelete([
-  'folder_1234567890abcdef',
-  'folder_0987654321fedcba'
-], {
-  force: true
+// Bulk delete (not wrapped by the JS SDK)
+await fetch('https://api.astracollab.app/v1/folders/bulk', {
+  method: 'DELETE',
+  headers: {
+    'Authorization': 'Bearer your-api-key-here',
+    'Content-Type': 'application/json'
+  },
+  body: JSON.stringify({
+    folderIds: ['folder_1234567890abcdef', 'folder_0987654321fedcba']
+  })
 });
 ```
 
-```typescript Next.js SDK
-import { useDeleteFolder } from '@astracollab/nextjs';
+```typescript Next.js Server Action
+'use server';
 
-function FolderList({ folders }) {
-  const { deleteFolder, isDeleting } = useDeleteFolder();
+import { AstraCollabClient } from '@astracollab/js';
 
-  const handleDelete = async (folderId, folderName) => {
-    const confirmed = confirm(
-      `Are you sure you want to delete "${folderName}" and all its contents? This action cannot be undone.`
-    );
-    
-    if (confirmed) {
-      await deleteFolder(folderId, {
-        force: true,
-        recursive: true
-      });
-    }
-  };
+const client = new AstraCollabClient({
+  apiKey: process.env.ASTRACOLLAB_API_KEY!
+});
 
-  return (
-    <div>
-      {folders.map(folder => (
-        <div key={folder.id}>
-          <span>{folder.name}</span>
-          <button 
-            onClick={() => handleDelete(folder.id, folder.name)}
-            disabled={isDeleting}
-          >
-            {isDeleting ? 'Deleting...' : 'Delete'}
-          </button>
-        </div>
-      ))}
-    </div>
-  );
+export async function deleteFolder(folderId: string) {
+  await client.deleteFolder(folderId);
 }
 ```
 
@@ -269,7 +202,7 @@ const deleteFolderWithConfirmation = async (folderId, folderName, fileCount) => 
   
   if (confirmed) {
     try {
-      await deleteFolder(folderId, { force: true });
+      await deleteFolder(folderId);
       console.log('Folder deleted successfully');
     } catch (error) {
       console.error('Failed to delete folder:', error);
@@ -284,28 +217,24 @@ Check folder contents before deletion:
 
 ```javascript
 const checkFolderContents = async (folderId) => {
-  const folder = await client.folders.get(folderId);
-  const files = await client.files.list({ folderId });
-  
+  const folders = await client.listFolders();
+  const folder = folders.find((item) => item.id === folderId);
+  const files = await client.listFiles(folderId);
+
   return {
     folder,
     fileCount: files.length,
-    totalSize: files.reduce((sum, file) => sum + file.size, 0)
+    totalSize: files.reduce((sum, file) => sum + Number(file.size), 0)
   };
 };
 ```
 
 ### Storage Impact
 
-Deleting folders will immediately free up storage space and reduce your usage quota. The freed space is reported in the response.
+Deleting folders immediately frees up storage space and reduces your usage quota as reflected by `getBillingInfo`.
 
 ### Recovery
 
 Some folders may be soft-deleted (moved to trash) instead of being permanently deleted. Check your organization settings for this behavior.
 
-Soft-deleted folders can be recovered within 30 days:
-
-```javascript
-// Recover a soft-deleted folder
-await client.folders.recover('folder_1234567890abcdef');
-```
+Soft-deleted folders can be recovered within 30 days from the dashboard.

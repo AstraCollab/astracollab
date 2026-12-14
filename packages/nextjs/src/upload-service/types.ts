@@ -51,6 +51,7 @@ export interface StartSingleUploadResponse {
 }
 
 // Constants
+export const MULTIPART_THRESHOLD_BYTES = 100 * 1024 * 1024;
 export const MAX_S3_CHUNKS = 10000;
 export const DEFAULT_CHUNK_SIZE_MB = 15;
 export const MIN_S3_PART_SIZE_MB = 5;
